@@ -43,6 +43,7 @@ export function createWarehouseLocationPolicy(repositories: {
     assertLocationUsable(id) {
       const { location, warehouse, branch, definitions } = resolveLocationContext(id);
       assertLocationUsable(location, warehouse, branch, definitions);
+      return { location, warehouse };
     },
     countLocationIds(id) {
       const { location, warehouse, branch, definitions } = resolveLocationContext(id);

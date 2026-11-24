@@ -2,6 +2,7 @@ import type Database from "better-sqlite3";
 import { AppError } from "../../shared/errors/app-error";
 import type { InventoryLedgerReader, MovementQuery } from "../application/ledger-reader";
 import type { StockBalanceRequest } from "../application/query-contracts";
+import type { StockBalanceDelta } from "../domain/StockMovementPlan";
 
 interface Movement {
   movementId: bigint;
@@ -39,6 +40,20 @@ export function createSqliteInventoryLedger(db: Database.Database) {
       SELECT id AS movementId, document AS documentId, item AS itemId, location AS locationId, delta, snapshot
       FROM movements WHERE ${clauses.join(" AND ")} ORDER BY id DESC LIMIT ?
     `).safeIntegers().all(...params, limit).map(row => ({ ...row, delta: integer(row.delta) }));
+  }
+
+  function movementsForCompensation(id: string) {
+    return db.prepare<[string], StockBalanceDelta & { line: bigint; snapshot: string }>(`
+      SELECT line, item AS itemId, location AS locationId, delta, snapshot
+      FROM movements WHERE document=? ORDER BY id DESC
+    `).safeIntegers().all(id).map(row => ({ ...row, line: Number(row.line), delta: integer(row.delta) }));
+  }
+
+  function* balanceDeltas(id: string): Iterable<StockBalanceDelta> {
+    const rows = db.prepare<[string], StockBalanceDelta>(`
+      SELECT item AS itemId, location AS locationId, delta FROM movements WHERE document=?
+    `).safeIntegers().iterate(id);
+    for (const row of rows) yield { ...row, delta: integer(row.delta) };
   }
 
   function ledgerTotals(identity?: StockBalanceRequest) {
@@ -83,5 +98,5 @@ export function createSqliteInventoryLedger(db: Database.Database) {
       return findDiscrepancies(identity)[0] ?? null;
     },
   } satisfies InventoryLedgerReader;
-  return { ...reader, ledgerTotals, findDiscrepancies };
+  return { ...reader, ledgerTotals, findDiscrepancies, movementsForCompensation, balanceDeltas };
 }

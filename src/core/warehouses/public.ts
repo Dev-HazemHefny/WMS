@@ -22,7 +22,8 @@ export type LocationOperation = "receipt" | "issue" | "transfer" | "count" | "re
 /** Read-only Inventory port; every read joins the invoking write transaction. */
 export interface WarehouseLocationPolicy {
   resolveLocation(id: string): import("./domain/entities").ResolvedLocation;
-  assertLocationUsable(id: string, operation: LocationOperation): void;
+  /** A policy can return the validated location context for reuse by the caller. */
+  assertLocationUsable(id: string, operation: LocationOperation): void | Pick<import("./domain/entities").ResolvedLocation, "location" | "warehouse">;
   listStockableLocations(warehouseId?: string): readonly import("./domain/entities").ResolvedLocation[];
   /** Validates the warehouse and includes inactive stockable locations for reporting. */
   listInventoryLocationIds(warehouseId: string): readonly string[];
