@@ -9,6 +9,10 @@ import { createInventoryWarehouseGateway } from "@core/warehouses/infrastructure
 import { createWarehouseDirectory } from "@core/warehouses/infrastructure/sqlite-directory";
 import { Quantity } from "@shared/catalog/quantity";
 import { runMigrations, verifyDatabase, verifySchema } from "./migrations";
+import { createVerifiedSnapshot } from "../recovery";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 let db: Database.Database;
 const max = 2n ** 63n - 1n;
@@ -89,7 +93,7 @@ it("creates the inventory schema, keys and non-cascading foreign keys on a fresh
   expect(rows("schema_migrations")).toContainEqual(expect.objectContaining({
     version: 8n, name: "inventory_balance_location_index",
   }));
-  checkIntegrity(8);
+  checkIntegrity(9);
 });
 
 it.each([0n, 1n, 1000n, 1250n, 10500n, 9007199254740991n, 9007199254740993n, max])(
@@ -152,32 +156,41 @@ it("rejects orphan keys and blocks deleting Catalog and Warehouse definitions in
 it("upgrades posted v7 history without rewriting rows and uses the location index for counts", () => {
   const { item } = fixture(7);
   db.exec("INSERT INTO operators VALUES('actor','Test','unused-test-digest'); INSERT INTO operator_roles VALUES('actor','admin');");
-  const { authorize } = createSqliteIdentity(db);
-  const execute = createInventory(db, authorize, createStockCatalog(db),
-    createInventoryWarehouseGateway(db, authorize, createSqliteLocationUsage(db)), jest.fn());
-  const postReceipt = (location: string, quantity: string) => {
-    const { id } = execute("actor", { op: "draft", kind: "receipt", lines: [{ item, location, quantity }] });
-    execute("actor", { op: "post", document: id!, version: 1, command: `post-${id}` });
-  };
-  postReceipt("bin-a", Quantity.fromScaled(max).toDecimalString());
+  const line = { item, location: "bin-a", quantity: Quantity.fromScaled(max).toDecimalString() };
+  db.prepare("INSERT INTO documents(id,kind,state,lines) VALUES('receipt','receipt','draft',?)").run(JSON.stringify([line]));
+  const snapshot = createStockCatalog(db).resolveStockItem(line, false).snapshot;
+  db.prepare("INSERT INTO movements(document,line,item,location,delta,snapshot) VALUES('receipt',0,?,'bin-a',?,?)")
+    .run(item, max, snapshot);
+  insertBalance(item, "bin-a", max);
+  db.exec("UPDATE documents SET state='posted',version=2 WHERE id='receipt'");
   const tables = ["products", "stock_items", "warehouses", "locations", "balances", "movements", "documents", "receipts", "audit"];
   const before = tables.map(rows);
   expect(locationPlan()[0].detail).toMatch(/SCAN balances/);
 
-  runMigrations(db);
+  runMigrations(db, 8);
   checkIntegrity(8);
   expect(tables.map(rows)).toEqual(before);
   expect(locationPlan()[0].detail).toMatch(/SEARCH balances USING INDEX balances_location/);
   const migrationHistory = rows("schema_migrations");
   const metadata = rows("app_metadata");
-  runMigrations(db);
+  runMigrations(db, 8);
   expect(rows("schema_migrations")).toEqual(migrationHistory);
   expect(rows("app_metadata")).toEqual(metadata);
   expect(tables.map(rows)).toEqual(before);
+  const root = mkdtempSync(join(tmpdir(), "wms-schema-"));
+  try {
+    runMigrations(db, 9, { beforeUpgrade: () => { createVerifiedSnapshot(db, root, join(root, "backups")); } });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+  const { authorize } = createSqliteIdentity(db);
+  const execute = createInventory(db, authorize, createStockCatalog(db),
+    createInventoryWarehouseGateway(db, authorize, createSqliteLocationUsage(db)), jest.fn());
   expect(execute("actor", { op: "history", item }).rows).toEqual([
     expect.objectContaining({ location: "bin-a", thousandths: max.toString() }),
   ]);
-  postReceipt("bin-b", "1.250");
+  const { id } = execute("actor", { op: "draft", kind: "receipt", lines: [{ item, location: "bin-b", quantity: "1.250" }] });
+  execute("actor", { op: "post", document: id!, version: 1, command: "second-receipt" });
   expect(execute("actor", { op: "balances" }).rows).toEqual([
     { item, location: "bin-a", thousandths: max.toString() },
     { item, location: "bin-b", thousandths: "1250" },
@@ -185,7 +198,7 @@ it("upgrades posted v7 history without rewriting rows and uses the location inde
   expect(db.prepare("SELECT delta, typeof(delta) AS storage FROM movements WHERE location='bin-b'")
     .safeIntegers().get()).toEqual({ delta: 1250n, storage: "integer" });
   expect(execute("actor", { op: "reconcile" }).rows).toEqual([]);
-  checkIntegrity(8);
+  checkIntegrity(9);
 });
 
 it("rolls back the index, schema metadata and version after a late migration failure", () => {
@@ -196,14 +209,14 @@ it("rolls back the index, schema metadata and version after a late migration fai
   const history = rows("schema_migrations");
   db.exec(`CREATE TEMP TRIGGER fail_v8 BEFORE INSERT ON schema_migrations
     WHEN NEW.version=8 BEGIN SELECT RAISE(ABORT,'injected migration failure'); END;`);
-  expect(() => runMigrations(db)).toThrow("injected migration failure");
+  expect(() => runMigrations(db, 8)).toThrow("injected migration failure");
   expect(db.prepare("SELECT name FROM sqlite_schema WHERE name=?").get(index)).toBeUndefined();
   expect(rows("schema_migrations")).toEqual(history);
   expect(rows("app_metadata")).toEqual(metadata);
   expect(rows("balances")).toEqual(before);
   checkIntegrity(7);
   db.exec("DROP TRIGGER fail_v8");
-  runMigrations(db);
+  runMigrations(db, 8);
   expect(rows("balances")).toEqual(before);
   checkIntegrity(8);
 });
@@ -214,7 +227,7 @@ it.each([-1n, 1.25])("rejects invalid legacy quantity %p before applying v8", (v
   insertBalance(item, "bin-a", value);
   db.pragma("ignore_check_constraints=OFF");
   const before = rows("balances");
-  expect(() => runMigrations(db)).toThrow(/CHECK constraint failed in balances/);
+  expect(() => runMigrations(db, 8)).toThrow(/CHECK constraint failed in balances/);
   expect(verifySchema(db)).toBe(7);
   expect(rows("balances")).toEqual(before);
 });
@@ -224,13 +237,13 @@ it("rejects legacy orphan balances without deleting them", () => {
   db.pragma("foreign_keys=OFF");
   insertBalance(item, "missing", 1n);
   const before = rows("balances");
-  expect(() => runMigrations(db)).toThrow("Invalid database foreign keys: balances references locations");
+  expect(() => runMigrations(db, 8)).toThrow("Invalid database foreign keys: balances references locations");
   expect(verifySchema(db)).toBe(7);
   expect(rows("balances")).toEqual(before);
 });
 
 it("rejects a v8 database missing the required balance index", () => {
-  runMigrations(db);
+  runMigrations(db, 8);
   db.exec("DROP INDEX balances_location");
-  expect(() => runMigrations(db)).toThrow("Incompatible schema v8: balances_location");
+  expect(() => runMigrations(db, 8)).toThrow("Incompatible schema v8: balances_location");
 });

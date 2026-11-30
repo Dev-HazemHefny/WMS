@@ -1,6 +1,7 @@
+import { useKeyedRequest } from "../shared/hooks/use-keyed-request";
 import { useEffect, useMemo, useState } from "react";
 import type { FormEvent } from "react";
-import type { Brand, Category, CategoryTreeNode, Page, RecordStatus, Unit, UnitDimension } from "../../shared/catalog/types";
+import type { Brand, Category, CategoryTreeNode, RecordStatus, Unit, UnitDimension } from "../../shared/catalog/types";
 import {
   Button,
   DataTable,
@@ -219,8 +220,6 @@ function UnitForm(props: {
 }
 
 export function UnitsPage() {
-  const [page, setPage] = useState<Page<Unit> | null>(null);
-  const [loading, setLoading] = useState(true);
   const [editing, setEditing] = useState<EditValue<Unit>>(false);
   const [search, setSearch] = useState("");
   const [status, setStatus] = useState<"all" | RecordStatus>("all");
@@ -228,19 +227,17 @@ export function UnitsPage() {
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
 
-  const load = async () => {
-    setLoading(true);
-    try {
-      const result = await window.warehouse.catalog.units.list({
-        page: currentPage, pageSize: 20, search: search || null,
-        status: status === "all" ? null : status
-      });
-      setPage(result);
-      setError(null);
-    } catch (caught) { setError(errorMessage(caught)); }
-    finally { setLoading(false); }
-  };
-  useEffect(() => { void load(); }, [search, status, currentPage]);
+  const list = useKeyedRequest(JSON.stringify([search, status, currentPage]), async () => {
+    const result = await window.warehouse.catalog.units.list({
+      page: currentPage, pageSize: 20, search: search || null,
+      status: status === "all" ? null : status
+    });
+    return { page: result };
+  });
+  const loading = list.state.status === "loading";
+  const page = list.state.status === "success" ? list.state.data.page : null;
+  const pageForNavigation = page ?? (currentPage > 1 ? list.lastData?.page : undefined);
+  const listError = list.state.status === "error" ? errorMessage(list.state.error) : null;
 
   const save = async (name: string, symbol: string, dimension: UnitDimension, description: string) => {
     const input = { name, symbol, dimension, description: description || null };
@@ -248,14 +245,16 @@ export function UnitsPage() {
     else await window.warehouse.catalog.units.create(input);
     setEditing(false);
     setSuccess(editing ? "تم تحديث وحدة القياس." : "تمت إضافة وحدة القياس.");
-    await load();
+    setError(null);
+    list.retry();
   };
   const toggle = async (unit: Unit) => {
     try {
       if (unit.status === "active") await window.warehouse.catalog.units.deactivate({ id: unit.id });
       else await window.warehouse.catalog.units.activate({ id: unit.id });
       setSuccess("تم تحديث حالة وحدة القياس.");
-      await load();
+      setError(null);
+      list.retry();
     } catch (caught) { setError(errorMessage(caught)); }
   };
   const remove = async (unit: Unit) => {
@@ -263,7 +262,8 @@ export function UnitsPage() {
     try {
       await window.warehouse.catalog.units.delete({ id: unit.id });
       setSuccess("تم حذف وحدة القياس.");
-      await load();
+      setError(null);
+      list.retry();
     } catch (caught) { setError(errorMessage(caught)); }
   };
 
@@ -271,7 +271,7 @@ export function UnitsPage() {
     <section>
       <PageTitle title="وحدات القياس" description="إدارة وحدات القياس المستخدمة في تعريف الأصناف."
         action={<Button variant="primary" onClick={() => setEditing(null)}>إضافة وحدة</Button>} />
-      {error && <Notice kind="error">{error}</Notice>}{success && <Notice kind="success">{success}</Notice>}
+      {(error || listError) && <Notice kind="error">{error || listError}</Notice>}{success && <Notice kind="success">{success}</Notice>}
       <SearchStatusFilter
         search={search}
         onSearch={(value) => { setSearch(value); setCurrentPage(1); }}
@@ -304,7 +304,7 @@ export function UnitsPage() {
           }
         ]}
       />
-      {page && <ListPagination page={page} currentPage={currentPage} onPage={setCurrentPage} />}
+      {pageForNavigation && <ListPagination page={pageForNavigation} currentPage={currentPage} onPage={setCurrentPage} />}
       {editing !== false && <UnitForm key={editing?.id ?? "new"} unit={editing} onClose={() => setEditing(false)} onSave={save} />}
     </section>
   );
@@ -356,8 +356,6 @@ function BrandForm(props: {
 }
 
 export function BrandsPage() {
-  const [page, setPage] = useState<Page<Brand> | null>(null);
-  const [loading, setLoading] = useState(true);
   const [editing, setEditing] = useState<EditValue<Brand>>(false);
   const [search, setSearch] = useState("");
   const [status, setStatus] = useState<"all" | RecordStatus>("all");
@@ -365,19 +363,17 @@ export function BrandsPage() {
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
 
-  const load = async () => {
-    setLoading(true);
-    try {
-      const result = await window.warehouse.catalog.brands.list({
-        page: currentPage, pageSize: 20, search: search || null,
-        status: status === "all" ? null : status
-      });
-      setPage(result);
-      setError(null);
-    } catch (caught) { setError(errorMessage(caught)); }
-    finally { setLoading(false); }
-  };
-  useEffect(() => { void load(); }, [search, status, currentPage]);
+  const list = useKeyedRequest(JSON.stringify([search, status, currentPage]), async () => {
+    const result = await window.warehouse.catalog.brands.list({
+      page: currentPage, pageSize: 20, search: search || null,
+      status: status === "all" ? null : status
+    });
+    return { page: result };
+  });
+  const loading = list.state.status === "loading";
+  const page = list.state.status === "success" ? list.state.data.page : null;
+  const pageForNavigation = page ?? (currentPage > 1 ? list.lastData?.page : undefined);
+  const listError = list.state.status === "error" ? errorMessage(list.state.error) : null;
 
   const save = async (data: { name: string; code: string; description: string; imageDataUrl?: string | null }) => {
     const input = { ...data, description: data.description || null };
@@ -385,14 +381,16 @@ export function BrandsPage() {
     else await window.warehouse.catalog.brands.create(input);
     setEditing(false);
     setSuccess(editing ? "تم تحديث العلامة التجارية." : "تمت إضافة العلامة التجارية.");
-    await load();
+    setError(null);
+    list.retry();
   };
   const toggle = async (brand: Brand) => {
     try {
       if (brand.status === "active") await window.warehouse.catalog.brands.deactivate({ id: brand.id });
       else await window.warehouse.catalog.brands.activate({ id: brand.id });
       setSuccess("تم تحديث حالة العلامة التجارية.");
-      await load();
+      setError(null);
+      list.retry();
     } catch (caught) { setError(errorMessage(caught)); }
   };
   const remove = async (brand: Brand) => {
@@ -400,7 +398,8 @@ export function BrandsPage() {
     try {
       await window.warehouse.catalog.brands.delete({ id: brand.id });
       setSuccess("تم حذف العلامة التجارية.");
-      await load();
+      setError(null);
+      list.retry();
     } catch (caught) { setError(errorMessage(caught)); }
   };
 
@@ -408,7 +407,7 @@ export function BrandsPage() {
     <section>
       <PageTitle title="العلامات التجارية" description="إدارة العلامات التجارية وربطها بالأصناف."
         action={<Button variant="primary" onClick={() => setEditing(null)}>إضافة علامة تجارية</Button>} />
-      {error && <Notice kind="error">{error}</Notice>}{success && <Notice kind="success">{success}</Notice>}
+      {(error || listError) && <Notice kind="error">{error || listError}</Notice>}{success && <Notice kind="success">{success}</Notice>}
       <SearchStatusFilter
         search={search}
         onSearch={(value) => { setSearch(value); setCurrentPage(1); }}
@@ -440,7 +439,7 @@ export function BrandsPage() {
           }
         ]}
       />
-      {page && <ListPagination page={page} currentPage={currentPage} onPage={setCurrentPage} />}
+      {pageForNavigation && <ListPagination page={pageForNavigation} currentPage={currentPage} onPage={setCurrentPage} />}
       {editing !== false && <BrandForm key={editing?.id ?? "new"} brand={editing} onClose={() => setEditing(false)} onSave={save} />}
     </section>
   );

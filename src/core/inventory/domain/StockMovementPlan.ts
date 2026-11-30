@@ -11,7 +11,7 @@ export interface StockMovement {
 }
 
 export type StockMovementPlan =
-  | { readonly kind: "STOCK_DOCUMENT" | "COUNT"; readonly movements: Iterable<StockMovement> }
+  | { readonly kind: "STOCK_DOCUMENT"; readonly movements: Iterable<StockMovement> }
   | { readonly kind: "COMPENSATION"; readonly originalDocumentId: string; readonly movements: Iterable<StockMovement> };
 
 interface ResolvedLine {

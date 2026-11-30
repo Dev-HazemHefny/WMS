@@ -23,7 +23,7 @@ let branch:BranchDto,warehouse:WarehouseDto,location:StorageLocationDto,item:str
 let handlers:Map<string,(event:IpcMainInvokeEvent,input:unknown)=>unknown>;
 const frame={url:"file:///qa/index.html"};
 const trustedEvent={sender:{id:71,mainFrame:frame},senderFrame:frame};
-const tables=["branches","warehouses","locations","documents","document_items","movements","balances","count_locks","receipts","audit"];
+const tables=["branches","warehouses","locations","documents","document_lines","count_sessions","count_lines","count_expected","reviewed_counts","movements","balances","count_locks","receipts","audit"];
 const state=()=>Object.fromEntries(tables.map(table=>[table,db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).safeIntegers().all()]));
 async function invoke<T=unknown>(channel:string,input?:unknown,event:unknown=trustedEvent):Promise<IpcResult<T>> {
   const handler=handlers.get(channel);
@@ -141,7 +141,7 @@ it("isolates capabilities by session and immediately drops admin authority on sw
   const switching=identity.login(71,"clerk","test-password-456",false);
   expect(await ok(IPC_CHANNELS.identity.capabilities)).toEqual({authenticated:false,permissions:[]});
   await denied(C.branches.create,sample(C.branches.create),"AUTH_REQUIRED");await switching;
-  expect(await ok(IPC_CHANNELS.identity.capabilities)).toEqual({authenticated:true,permissions:["read"]});
+  expect(await ok(IPC_CHANNELS.identity.capabilities)).toEqual({authenticated:true,permissions:["draft","read"]});
   expect((await ok<BranchDetailsDto>(C.branches.get,{id:branch.id})).branch.id).toBe(branch.id);
   await denied(C.branches.create,sample(C.branches.create),"FORBIDDEN");
   await ok("identity:logout");
@@ -153,7 +153,8 @@ it("isolates capabilities by session and immediately drops admin authority on sw
 it.each([{roles:["clerk"]},{roles:["supervisor"]},{roles:["clerk","supervisor"]}])("keeps lower-role Warehouse grants scoped to their actual union: $roles",async({roles})=>{
   await identity.addOperator(71,"operator","test-password-456",roles);
   await identity.login(71,"operator","test-password-456",false);
-  expect(await ok(IPC_CHANNELS.identity.capabilities)).toEqual({authenticated:true,permissions:["read"]});
+  const permissions=["read",...(roles.includes("clerk")?["draft"]:[]),...(roles.includes("supervisor")?["count","post","reverse"]:[])].sort();
+  expect(await ok(IPC_CHANNELS.identity.capabilities)).toEqual({authenticated:true,permissions});
   await ok(C.locations.list,{warehouseId:warehouse.id});
   for(const channel of [C.branches.create,C.branches.setStatus,C.locations.reparent,C.warehouses.reassign])await denied(channel,sample(channel),"FORBIDDEN");
   const user=identity.actor(71);

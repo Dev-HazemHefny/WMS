@@ -99,17 +99,34 @@ export function assertActiveWarehouse(warehouse: Warehouse, branch: Branch): voi
 }
 
 export function assertActiveLocation(location: StorageLocation, warehouse: Warehouse, branch: Branch, locations: readonly StorageLocation[]): void {
+  assertActiveLocationPath(location, warehouse, branch, () => {
+    // Use the supplied candidate to support validating an activation before saving it.
+    const scope = locations.filter(row => row.id !== location.id).concat(location);
+    return locationPath(location.id, scope);
+  });
+}
+
+function assertActiveLocationPath(
+  location: StorageLocation, warehouse: Warehouse, branch: Branch, path: () => readonly StorageLocation[],
+): void {
   assertActiveWarehouse(warehouse, branch);
   if (location.warehouseId !== warehouse.id) reject("LOCATION_WAREHOUSE_MISMATCH", "الموقع لا يتبع هذا المخزن");
-  // Use the supplied candidate to support validating an activation before saving it.
-  const scope = locations.filter(row => row.id !== location.id).concat(location);
-  if (locationPath(location.id, scope).some(row => row.status !== "active")) {
+  if (path().some(row => row.status !== "active")) {
     reject("LOCATION_INACTIVE", "الموقع أو أحد المواقع الأب غير نشط");
   }
 }
 
 export function assertLocationUsable(location: StorageLocation, warehouse: Warehouse, branch: Branch, locations: readonly StorageLocation[]): void {
   assertActiveLocation(location, warehouse, branch, locations);
+  assertStockable(location);
+}
+
+export function assertLocationPathUsable(location: StorageLocation, warehouse: Warehouse, branch: Branch, path: readonly StorageLocation[]): void {
+  assertActiveLocationPath(location, warehouse, branch, () => path);
+  assertStockable(location);
+}
+
+function assertStockable(location: StorageLocation): void {
   if (!location.isStockable) reject("LOCATION_NOT_STOCKABLE", "الموقع غير مخصص لتخزين الأصناف");
 }
 

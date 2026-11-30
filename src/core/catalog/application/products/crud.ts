@@ -1,3 +1,4 @@
+import { assertNoActiveCountUsage } from "../active-count-usage";
 import type {
   Page,
   Product,
@@ -136,44 +137,46 @@ export function createProductCrudUseCases(ctx: ProductContext) {
       return details(id);
     },
     updateProduct(id: string, input: ProductInput): ProductDetails {
-      const current = requireProduct(id);
-      const name = parseRequiredText(input.name, "اسم الصنف");
-      const sku = parseSku(input.sku);
-      const description = parseOptionalText(input.description);
-      if ((input.variants ?? []).length > 0) {
-        throw new DomainError(
-          "VARIANTS_NOT_ALLOWED_HERE",
-          "استخدم شاشة إدارة المتغيرات لإضافة أو تعديل المتغيرات لهذه الصنف."
-        );
-      }
-      if ((input.packaging ?? []).length > 0 || (input.barcodes ?? []).length > 0) {
-        throw new DomainError(
-          "NESTED_UPDATE_NOT_ALLOWED",
-          "استخدم شاشات وحدات التعبئة والباركود لإضافتها أو تعديلها لهذه الصنف."
-        );
-      }
-      if (input.categoryId !== current.categoryId) requireActiveCategory(input.categoryId);
-      else if (!deps.categories.findById(input.categoryId)) throw new DomainError("CATEGORY_NOT_FOUND", "التصنيف غير موجود");
-      if (input.baseUnitId !== current.baseUnitId) {
-        requireActiveUnit(input.baseUnitId);
-        if (deps.packaging.listForOwner("product", id).length > 0) {
-          throw new DomainError("BASE_UNIT_LOCKED", "لا يمكن تغيير الوحدة الأساسية بعد تعريف وحدات التعبئة");
+      return deps.uow.run(effects => {
+        const current = requireProduct(id);
+        if (current.baseUnitId !== input.baseUnitId || (current.allowDecimalQuantity && !input.allowDecimalQuantity) ||
+            current.productType !== input.productType) assertNoActiveCountUsage(deps.countUsage, "product", id);
+        const name = parseRequiredText(input.name, "اسم الصنف");
+        const sku = parseSku(input.sku);
+        const description = parseOptionalText(input.description);
+        if ((input.variants ?? []).length > 0) {
+          throw new DomainError(
+            "VARIANTS_NOT_ALLOWED_HERE",
+            "استخدم شاشة إدارة المتغيرات لإضافة أو تعديل المتغيرات لهذه الصنف."
+          );
         }
-      }
-      const brandId = input.brandId ?? null;
-      if (brandId !== current.brandId) requireActiveBrand(brandId);
-      reserveSku(sku, id);
-      const dependents = deps.products.countDependents(id);
-      assertCanChangeProductType(input.productType, {
-        productType: current.productType,
-        variantCount: dependents.variants,
-        productPackagingCount: dependents.packaging,
-        productBarcodeCount: dependents.barcodes
-      });
-      if (!input.allowDecimalQuantity && deps.packaging.hasFractionalForProduct(id)) {
-        throw new DomainError("FRACTIONAL_FACTOR", "لا يمكن منع الكميات العشرية لوجود عوامل تحويل كسرية");
-      }
-      deps.uow.run(effects => {
+        if ((input.packaging ?? []).length > 0 || (input.barcodes ?? []).length > 0) {
+          throw new DomainError(
+            "NESTED_UPDATE_NOT_ALLOWED",
+            "استخدم شاشات وحدات التعبئة والباركود لإضافتها أو تعديلها لهذه الصنف."
+          );
+        }
+        if (input.categoryId !== current.categoryId) requireActiveCategory(input.categoryId);
+        else if (!deps.categories.findById(input.categoryId)) throw new DomainError("CATEGORY_NOT_FOUND", "التصنيف غير موجود");
+        if (input.baseUnitId !== current.baseUnitId) {
+          requireActiveUnit(input.baseUnitId);
+          if (deps.packaging.listForOwner("product", id).length > 0) {
+            throw new DomainError("BASE_UNIT_LOCKED", "لا يمكن تغيير الوحدة الأساسية بعد تعريف وحدات التعبئة");
+          }
+        }
+        const brandId = input.brandId ?? null;
+        if (brandId !== current.brandId) requireActiveBrand(brandId);
+        reserveSku(sku, id);
+        const dependents = deps.products.countDependents(id);
+        assertCanChangeProductType(input.productType, {
+          productType: current.productType,
+          variantCount: dependents.variants,
+          productPackagingCount: dependents.packaging,
+          productBarcodeCount: dependents.barcodes
+        });
+        if (!input.allowDecimalQuantity && deps.packaging.hasFractionalForProduct(id)) {
+          throw new DomainError("FRACTIONAL_FACTOR", "لا يمكن منع الكميات العشرية لوجود عوامل تحويل كسرية");
+        }
         const imageDataUrl = input.imageDataUrl === "" ? null : input.imageDataUrl;
         const imagePath = replaceCatalogImage(deps, effects, "products", imageDataUrl, current.imagePath);
         const product: Product = {
@@ -190,8 +193,8 @@ export function createProductCrudUseCases(ctx: ProductContext) {
           updatedAt: deps.clock.nowIso()
         };
         deps.products.update(product);
+        return details(id);
       });
-      return details(id);
     },
     activateProduct(id: string): Product {
       const current = requireProduct(id);
@@ -201,20 +204,24 @@ export function createProductCrudUseCases(ctx: ProductContext) {
       return product;
     },
     deactivateProduct(id: string): Product {
-      const current = requireProduct(id);
-      if (current.status === "inactive") return current;
-      const product = { ...current, status: "inactive" as const, updatedAt: deps.clock.nowIso() };
-      deps.products.update(product);
-      return product;
+      return deps.uow.run(() => {
+        const current = requireProduct(id);
+        if (current.status === "inactive") return current;
+        assertNoActiveCountUsage(deps.countUsage, "product", id);
+        const product = { ...current, status: "inactive" as const, updatedAt: deps.clock.nowIso() };
+        deps.products.update(product);
+        return product;
+      });
     },
     deleteProduct(id: string): void {
-      const current = requireProduct(id);
-      const dependents = deps.products.countDependents(id);
-      assertCanDeleteReferenced(
-        dependents.variants + dependents.barcodes + dependents.packaging,
-        "لا يمكن حذف الصنف لوجود متغيرات أو باركود أو وحدات تعبئة مرتبطة به. يمكنك تعطيله بدلًا من ذلك."
-      );
-      deps.uow.run(effects => {
+      return deps.uow.run(effects => {
+        const current = requireProduct(id);
+        assertNoActiveCountUsage(deps.countUsage, "product", id);
+        const dependents = deps.products.countDependents(id);
+        assertCanDeleteReferenced(
+          dependents.variants + dependents.barcodes + dependents.packaging,
+          "لا يمكن حذف الصنف لوجود متغيرات أو باركود أو وحدات تعبئة مرتبطة به. يمكنك تعطيله بدلًا من ذلك."
+        );
         deps.products.delete(id);
         replaceCatalogImage(deps, effects, "products", null, current.imagePath);
       });

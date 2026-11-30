@@ -29,6 +29,7 @@ import type {
 } from "../../domain/repositories";
 import { parseBarcode } from "../../domain/values";
 import type { Clock, IdGenerator, ImageStorage, UnitOfWork } from "../ports";
+import type { CatalogCountUsage } from "../../public";
 
 export interface ProductDependencies {
   categories: CategoryRepository;
@@ -42,6 +43,7 @@ export interface ProductDependencies {
   clock: Clock;
   ids: IdGenerator;
   uow: UnitOfWork;
+  countUsage?: CatalogCountUsage;
 }
 
 export interface ProductContext {
@@ -50,6 +52,10 @@ export interface ProductContext {
   requireVariant(id: string): StoredVariant;
   requireActiveCategory(id: string): Category;
   requireActiveUnit(id: string): Unit;
+  validatePackagingConversion(
+    ownerType: PackagingUnit["ownerType"], ownerId: string, unitId: string,
+    baseUnitId: string, factorText: string, allowDecimals: boolean, existingId?: string
+  ): ConversionFactor;
   requireActiveBrand(id: string | null | undefined): Brand | null;
   reserveSku(sku: string, ownerId?: string): void;
   toVariantView(variant: StoredVariant): VariantView;
@@ -117,8 +123,10 @@ export function createProductContext(deps: ProductDependencies): ProductContext 
     if (owner && owner.ownerId !== ownerId) throw new DomainError("DUPLICATE_SKU", `كود الصنف مستخدم بالفعل: ${sku}`);
   };
 
-  const toVariantView = (variant: StoredVariant): VariantView => {
-    const unit = deps.units.findById(variant.baseUnitId);
+  const toVariantView = (
+    variant: StoredVariant,
+    unit: Pick<Unit, "name" | "symbol"> | null = deps.units.findById(variant.baseUnitId),
+  ): VariantView => {
     return {
       id: variant.id,
       productId: variant.productId,
@@ -146,9 +154,31 @@ export function createProductContext(deps: ProductDependencies): ProductContext 
       baseUnitName: unit?.name ?? "",
       baseUnitSymbol: unit?.symbol ?? "",
       packaging: deps.packaging.listForOwner("product", product.id),
-      variants: deps.variants.listByProduct(product.id).map(toVariantView),
+      variants: deps.variants.listByProduct(product.id).map(({ variant, unit }) => toVariantView(variant, unit)),
       barcodes: deps.barcodes.listForProduct(product.id)
     };
+  };
+
+  const validatePackagingConversion = (
+    ownerType: PackagingUnit["ownerType"],
+    ownerId: string,
+    unitId: string,
+    baseUnitId: string,
+    factorText: string,
+    allowDecimals: boolean,
+    existingId?: string
+  ): ConversionFactor => {
+    const packagingUnit = requireActiveUnit(unitId);
+    const baseUnit = requireActiveUnit(baseUnitId);
+    assertCompatibleUnitDimensions(baseUnit.dimension, packagingUnit.dimension);
+    assertNotBaseUnit(baseUnitId, unitId);
+    const duplicate = deps.packaging.findByOwnerAndUnit(ownerType, ownerId, unitId);
+    if (duplicate && duplicate.id !== existingId) {
+      throw new DomainError("DUPLICATE_PACKAGING", "وحدة التعبئة هذه مضافة بالفعل");
+    }
+    const factor = ConversionFactor.parse(factorText);
+    assertFactorPolicy(allowDecimals, factor);
+    return factor;
   };
 
   const insertPackaging = (
@@ -160,15 +190,7 @@ export function createProductContext(deps: ProductDependencies): ProductContext 
     baseUnitId: string
   ): PackagingUnit => {
     assertPackagingOwner(product.productType, ownerType);
-    const packagingUnit = requireActiveUnit(unitId);
-    const baseUnit = requireActiveUnit(baseUnitId);
-    assertCompatibleUnitDimensions(baseUnit.dimension, packagingUnit.dimension);
-    assertNotBaseUnit(baseUnitId, unitId);
-    if (deps.packaging.findByOwnerAndUnit(ownerType, ownerId, unitId)) {
-      throw new DomainError("DUPLICATE_PACKAGING", "وحدة التعبئة هذه مضافة بالفعل");
-    }
-    const factor = ConversionFactor.parse(factorText);
-    assertFactorPolicy(product.allowDecimalQuantity, factor);
+    const factor = validatePackagingConversion(ownerType, ownerId, unitId, baseUnitId, factorText, product.allowDecimalQuantity);
     const now = deps.clock.nowIso();
     const record: PackagingUnit = {
       id: deps.ids.next(),
@@ -230,6 +252,7 @@ export function createProductContext(deps: ProductDependencies): ProductContext 
     requireVariant,
     requireActiveCategory,
     requireActiveUnit,
+    validatePackagingConversion,
     requireActiveBrand,
     reserveSku,
     toVariantView,

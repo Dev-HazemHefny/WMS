@@ -52,10 +52,10 @@ export function Choice({ label, value, options, placeholder, onChange }: {
   </label>;
 }
 
-export function ItemChoice({ directory, value, onChange }: {
-  directory: InventoryDirectory; value: string; onChange: (id: string) => void;
+export function ItemChoice({ directory, value, optional, onChange }: {
+  directory: InventoryDirectory; value: string; optional?: boolean; onChange: (id: string) => void;
 }) {
-  return <Choice label="الصنف" value={value} onChange={onChange} placeholder="اختر صنفًا"
+  return <Choice label="الصنف" value={value} onChange={onChange} placeholder={optional ? "كل الأصناف" : "اختر صنفًا"}
     options={Array.from(directory.items.values(), item => ({ id: item.id, label: `${item.name} · ${item.sku}` }))} />;
 }
 

@@ -78,3 +78,54 @@ it("still rejects import cycles", () => {
   expect(result.status).toBe(1);
   expect(result.stderr).toContain("src/core/identity/application/a.ts -> src/core/identity/application/b.ts -> src/core/identity/application/a.ts");
 });
+
+it("rejects acyclic Domain-to-Application imports, including types", () => {
+  const result = check({
+    "src/core/identity/domain/entity.ts": 'import type { Port } from "../application/ports";',
+    "src/core/identity/application/ports.ts": "export interface Port {}",
+  });
+  expect(result.status).toBe(1);
+  expect(result.stderr).toContain("src/core/identity/domain/entity.ts imports src/core/identity/application/ports.ts");
+});
+
+it("rejects a Domain runtime dependency on Application through a public barrel", () => {
+  const result = check({
+    "src/core/catalog/domain/entity.ts": 'import { service } from "@core/identity/public";',
+    "src/core/identity/public.ts": 'export { service } from "./application/service";',
+    "src/core/identity/application/service.ts": "export const service = 1;",
+  });
+  expect(result.status).toBe(1);
+  expect(result.stderr).toContain("src/core/catalog/domain/entity.ts -> src/core/identity/public.ts -> src/core/identity/application/service.ts");
+});
+
+it("allows a Domain public type dependency and host composition of adapters", () => {
+  const result = check({
+    "src/core/catalog/domain/entity.ts": 'import { type Port } from "@core/identity/public";',
+    "src/core/identity/public.ts": 'export type { Port } from "./application/ports"; export { service } from "./application/service";',
+    "src/core/identity/application/ports.ts": "export interface Port {}",
+    "src/core/identity/application/service.ts": "export const service = 1;",
+    "src/core/identity/infrastructure/adapter.ts": 'import "node:fs";',
+    "electron/main/main.ts": 'import "@core/identity/infrastructure/adapter";',
+  });
+  expect(result.stderr).toBe("");
+  expect(result.status).toBe(0);
+});
+
+it.each(["src/shared", "src/core/shared"])("rejects indirect platform access from portable %s", shared => {
+  const result = check({
+    [`${shared}/public.ts`]: 'export type { Adapter } from "./internal";',
+    [`${shared}/internal.ts`]: 'import type { Stats } from "node:fs"; export type Adapter = Stats;',
+  });
+  expect(result.status).toBe(1);
+  expect(result.stderr).toMatch(/(?:public\.ts -> )?src\/(?:core\/)?shared\/internal\.ts -> node:fs/);
+});
+
+it("rejects an Application dependency on infrastructure through a public barrel", () => {
+  const result = check({
+    "src/core/catalog/application/consumer.ts": 'import type { Adapter } from "@core/identity/public";',
+    "src/core/identity/public.ts": 'export type { Adapter } from "./infrastructure/adapter";',
+    "src/core/identity/infrastructure/adapter.ts": "export interface Adapter {}",
+  });
+  expect(result.status).toBe(1);
+  expect(result.stderr).toContain("src/core/catalog/application/consumer.ts -> src/core/identity/public.ts -> src/core/identity/infrastructure/adapter.ts");
+});

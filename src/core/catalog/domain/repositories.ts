@@ -83,7 +83,7 @@ export interface VariantRepository {
   update(variant: StoredVariant): void;
   delete(id: string): void;
   findById(id: string): StoredVariant | null;
-  listByProduct(productId: string): StoredVariant[];
+  listByProduct(productId: string): { variant: StoredVariant; unit: Pick<Unit, "name" | "symbol"> | null }[];
   list(query: VariantListQuery): Page<VariantListItem>;
   findBySignature(productId: string, signature: string): string | null;
   countDependents(id: string): { barcodes: number; packaging: number };

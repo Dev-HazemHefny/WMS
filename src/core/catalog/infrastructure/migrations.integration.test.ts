@@ -136,6 +136,74 @@ describe("catalog database migrations", () => {
     expect(label.unitLabel).toContain("عبوة");
   });
 
+  it("preserves packaging validation precedence and permits keeping the same unit on update", () => {
+    const catalog = createSqliteCatalog(db, { save: () => "", read: () => null, remove: () => undefined });
+    const category = catalog.createCategory({ name: "Category", code: "GENERAL" });
+    const base = catalog.createUnit({ name: "Piece", symbol: "pc", dimension: "count" });
+    const box = catalog.createUnit({ name: "Box", symbol: "box", dimension: "count" });
+    const bag = catalog.createUnit({ name: "Bag", symbol: "bag", dimension: "count" });
+    const mass = catalog.createUnit({ name: "Gram", symbol: "g", dimension: "mass" });
+    const { product } = catalog.createProduct({
+      name: "Packed item", sku: "PACKED", categoryId: category.id, baseUnitId: base.id,
+      productType: "simple", allowDecimalQuantity: false,
+    });
+    const add = (unitId: string, conversionFactor: string) =>
+      catalog.addPackaging({ ownerType: "product", ownerId: product.id, unitId, conversionFactor });
+    const pack = add(box.id, "6");
+    add(bag.id, "4");
+    const update = (unitId: string, conversionFactor: string) =>
+      catalog.updatePackaging({ id: pack.id, unitId, conversionFactor });
+
+    for (const [unitId, failure] of [
+      [mass.id, "UNIT_DIMENSION_MISMATCH"], [base.id, "PACKAGING_BASE_UNIT"], [bag.id, "DUPLICATE_PACKAGING"],
+    ]) {
+      expect(() => add(unitId, "invalid")).toThrow(expect.objectContaining({ code: failure }));
+      expect(() => update(unitId, "invalid")).toThrow(expect.objectContaining({ code: failure }));
+    }
+    expect(() => update(box.id, "1.5")).toThrow(expect.objectContaining({ code: "FRACTIONAL_FACTOR" }));
+    expect(catalog.getProduct(product.id).packaging).toContainEqual(expect.objectContaining({ id: pack.id, numerator: 6 }));
+    expect(update(box.id, "8")).toMatchObject({ id: pack.id, unitId: box.id, numerator: 8 });
+  });
+
+  it("characterizes variant-bearing parents created through type transition and last-variant deletion", () => {
+    const catalog = createSqliteCatalog(db, { save: () => "", read: () => null, remove: () => undefined });
+    const category = catalog.createCategory({ name: "Category", code: "GENERAL" });
+    const base = catalog.createUnit({ name: "Piece", symbol: "pc", dimension: "count" });
+    const input = {
+      name: "Variant parent", sku: "PARENT", categoryId: category.id, baseUnitId: base.id,
+      productType: "with_variants", allowDecimalQuantity: false,
+    } as const;
+    expect(() => catalog.createProduct(input)).toThrow(expect.objectContaining({ code: "VARIANTS_REQUIRED" }));
+    const { product } = catalog.createProduct({ ...input, productType: "simple" });
+    expect(catalog.updateProduct(product.id, input)).toMatchObject({ product: { productType: "with_variants" }, variants: [] });
+    const variant = catalog.createVariant({
+      productId: product.id, name: "Red", sku: "RED", attributes: [{ name: "Color", value: "Red" }],
+    });
+    catalog.deleteVariant({ id: variant.id });
+    expect(catalog.getProduct(product.id)).toMatchObject({ product: { productType: "with_variants" }, variants: [] });
+    expect(db.prepare("SELECT id FROM stock_items").all()).toEqual([]);
+  });
+
+  it("characterizes create and update collisions in persisted variant attribute signatures", () => {
+    const catalog = createSqliteCatalog(db, { save: () => "", read: () => null, remove: () => undefined });
+    const category = catalog.createCategory({ name: "Category", code: "GENERAL" });
+    const base = catalog.createUnit({ name: "Piece", symbol: "pc", dimension: "count" });
+    const first = { name: "First", sku: "FIRST", attributes: [{ name: "A", value: "B=C" }] };
+    const { product } = catalog.createProduct({
+      name: "Variant parent", sku: "PARENT", categoryId: category.id, baseUnitId: base.id,
+      productType: "with_variants", allowDecimalQuantity: false, variants: [first],
+    });
+    const second = { name: "Second", sku: "SECOND", attributes: [{ name: "A=B", value: "C" }] };
+    expect(() => catalog.createVariant({ ...second, productId: product.id }))
+      .toThrow(expect.objectContaining({ code: "DUPLICATE_VARIANT" }));
+    const variant = catalog.createVariant({ ...second, productId: product.id, attributes: [{ name: "Size", value: "S" }] });
+    expect(() => catalog.updateVariant({ ...second, id: variant.id, baseUnitId: base.id }))
+      .toThrow(expect.objectContaining({ code: "DUPLICATE_VARIANT" }));
+    expect(db.prepare("SELECT attributes_signature signature FROM product_variants ORDER BY sku").all())
+      .toEqual([{ signature: "a=b=c" }, { signature: "size=s" }]);
+    expect(catalog.getVariant(variant.id).attributes).toMatchObject([{ name: "Size", value: "S" }]);
+  });
+
   it("rejects legacy units defaulted to 'other' from packaging conversions (H-01)", () => {
     let nextId = 0;
     const catalog = createSqliteCatalog(

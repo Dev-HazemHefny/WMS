@@ -11,15 +11,17 @@ import { createSqliteLocationUsage } from "../../src/core/inventory/infrastructu
 import { createInventory } from "../../src/core/inventory/infrastructure/sqlite-inventory";
 import { createInventoryWarehouseGateway } from "../../src/core/warehouses/infrastructure/create-inventory-gateway";
 import { createSqliteWarehouses } from "../../src/core/warehouses/infrastructure/create-sqlite-warehouses";
-import type { StockLine } from "../../src/shared/ipc/stock";
-import { groups, makeVariants, units } from "./catalog";
+import type { BarcodeDraft } from "../../src/shared/catalog/types";
+import { brands, categories, families, groups, units, type Packs } from "./catalog";
+import { branches, company, sites, type SiteCode } from "./facilities";
+import { seedStock, type OpeningItem } from "./stock";
 
 export const seedAccounts = {
   admin: { name: "demo-admin", password: "demo-admin-local-2026" },
   clerk: { name: "demo-clerk", password: "demo-clerk-local-2026" },
   supervisor: { name: "demo-supervisor", password: "demo-supervisor-local-2026" },
 };
-const demo = "Pre-Phase 5 development sample";
+const demo = "warehouse-wms-arabic-factory-v1";
 const windowId = 1;
 
 function barcodeGenerator() {
@@ -47,118 +49,91 @@ function seedDefinitions(db: Database.Database, directory: string, identity: Ret
   );
   const nextBarcode = barcodeGenerator();
 
-  return catalog.runMutation(() => {
-    const unitIds = Object.fromEntries(Object.entries(units).map(([key, unit]) =>
-      [key, catalog.createUnit({ ...unit, description: demo }).id],
+  catalog.runMutation(() => {
+    const unitIds = Object.fromEntries(Object.entries(units).map(([code, unit]) => [code, catalog.createUnit(unit).id]));
+    const brandIds = Object.fromEntries(Object.entries(brands).map(([code, name]) => [code, catalog.createBrand({ code, name }).id]));
+    const categoryIds = new Map<string, string>();
+    for (const [code, name, parent] of categories) {
+      const parentId = parent ? categoryIds.get(parent) : undefined;
+      if (parent && !parentId) throw new Error(`Unknown parent category: ${parent}`);
+      categoryIds.set(code, catalog.createCategory({ code, name, parentId }).id);
+    }
+
+    const branchIds = Object.fromEntries(Object.entries(branches).map(([code, branch]) =>
+      [code, warehouses.createBranch({ ...branch, code: `BR-${code}` }).id],
     ));
-    const retiredUnit = catalog.createUnit({ name: "Legacy crate", symbol: "crate", dimension: "count", description: demo });
-    catalog.deactivateUnit(retiredUnit.id);
-    const retiredBrand = catalog.createBrand({ code: "DEMO-RETIRED", name: "Old Canal Trading", description: demo });
-    catalog.deactivateBrand(retiredBrand.id);
-    const retiredCategory = catalog.createCategory({ code: "DEMO-RETIRED", name: "Discontinued Supplies", description: demo });
-    catalog.deactivateCategory(retiredCategory.id);
-
-    const main = warehouses.createBranch({ code: "DEMO-CAI", name: "Main Branch", address: "Nasr City, Cairo", description: demo });
-    const alex = warehouses.createBranch({ code: "DEMO-ALX", name: "Alexandria Branch", address: "Borg El Arab, Alexandria", description: demo });
-    const former = warehouses.createBranch({ code: "DEMO-OLD", name: "Former Giza Branch", address: "Giza", description: demo });
-    const central = warehouses.createWarehouse({ code: "DEMO-CENTRAL", name: "Central Warehouse", branchId: main.id, description: demo });
-    const retail = warehouses.createWarehouse({ code: "DEMO-RETAIL", name: "Retail Warehouse", branchId: main.id, description: demo });
-    const coastal = warehouses.createWarehouse({ code: "DEMO-COAST", name: "Alexandria Distribution Warehouse", branchId: alex.id, description: demo });
-    const closed = warehouses.createWarehouse({ code: "DEMO-CLOSED", name: "Former Giza Warehouse", branchId: former.id, description: demo });
-    warehouses.setWarehouseStatus(closed.id, "inactive", closed.version);
-    warehouses.setBranchStatus(former.id, "inactive", former.version);
-
-    function location(
-      warehouseId: string, code: string, name: string, locationType: "zone" | "shelf" | "bin",
-      isStockable: boolean, parentId?: string,
-    ) {
-      return warehouses.createLocation({ warehouseId, code, name, locationType, isStockable, parentId });
+    const bins = {} as Record<SiteCode, Map<string, string[]>>;
+    for (const code of Object.keys(sites) as SiteCode[]) {
+      const { branch, name, description, zones } = sites[code];
+      const warehouse = warehouses.createWarehouse({ code: `WH-${code}`, branchId: branchIds[branch], name, description });
+      const location = (locCode: string, locName: string, locationType: "zone" | "shelf" | "bin", parentId?: string) =>
+        warehouses.createLocation({
+          warehouseId: warehouse.id, code: locCode, name: locName, locationType,
+          parentId, isStockable: locationType === "bin",
+        });
+      const siteBins = new Map<string, string[]>();
+      for (const zone of zones) {
+        const area = location(zone.code, zone.name, "zone");
+        const parent = zone.shelf ? location(`${zone.code}-S01`, zone.shelf, "shelf", area.id) : area;
+        siteBins.set(zone.code, (zone.bins ?? []).map((bin, index) =>
+          location(`${zone.code}-B0${index + 1}`, bin, "bin", parent.id).id,
+        ));
+      }
+      if (code === "RM") {
+        const retired = location("OLD-B01", "موقع تخزين قديم خارج الخدمة", "bin");
+        warehouses.setLocationStatus(retired.id, "inactive", retired.version);
+      }
+      bins[code] = siteBins;
     }
-    const [centralBins, retailBins, coastalBins] = [central, retail, coastal].map(warehouse => {
-      const receiving = location(warehouse.id, "DEMO-REC", "Receiving Zone", "zone", false);
-      location(warehouse.id, "DEMO-DOCK", "Receiving Dock 01", "bin", true, receiving.id);
-      const zone = location(warehouse.id, "DEMO-A", "Storage Zone A", "zone", false);
-      const shelf = location(warehouse.id, "DEMO-A01", "Shelf A-01", "shelf", false, zone.id);
-      const bins = ["01", "02", "03", "04"].map(number =>
-        location(warehouse.id, `DEMO-A010${number}`, `Bin A-01-${number}`, "bin", true, shelf.id).id,
-      );
-      const reserve = location(warehouse.id, "DEMO-B", "Bulk Storage Zone B", "zone", false);
-      location(warehouse.id, "DEMO-B01", "Bulk Bay B-01", "bin", true, reserve.id);
-      const retired = location(warehouse.id, "DEMO-OLD", "Retired Overflow Bin", "bin", true, reserve.id);
-      warehouses.setLocationStatus(retired.id, "inactive", retired.version);
-      return bins;
-    });
 
-    const centralLines: StockLine[] = [];
-    const retailLines: StockLine[] = [];
-    const coastalLines: StockLine[] = [];
-    let zeroLine: StockLine | undefined;
-    groups.forEach((group, groupIndex) => {
-      const root = catalog.createCategory({ code: `DEMO-${group.code}`, name: group.name, description: demo });
-      const section = catalog.createCategory({ code: `DEMO-${group.code}-STOCK`, name: group.aisle, parentId: root.id, description: demo });
-      const reserve = catalog.createCategory({ code: `DEMO-${group.code}-RESERVE`, name: `${group.name} Reserve`, parentId: section.id, description: demo });
-      const brand = catalog.createBrand({ code: `DEMO-${group.code}`, name: group.brand, description: demo });
+    const opening: OpeningItem[] = [];
+    const packagingFor = (packs: Packs) => Object.entries(packs).map(([unit, conversionFactor]) =>
+      ({ unitId: unitIds[unit], conversionFactor }),
+    );
+    function barcodesFor(packaging: ReturnType<typeof packagingFor>): BarcodeDraft[] {
+      const result: BarcodeDraft[] = [{ code: nextBarcode() }];
+      if (packaging.length) result.push({ code: nextBarcode(), packagingUnitId: packaging[0].unitId });
+      return result;
+    }
 
-      group.products.forEach(([code, name, unit = "piece", attribute, options], index) => {
-        const sku = `DEMO-${code}`;
-        const decimal = unit !== "piece";
-        const packaging = unit === "piece" ? [
-          { unitId: unitIds.pack, conversionFactor: "6" },
-          { unitId: unitIds.carton, conversionFactor: "24" },
-        ] : [{
-          unitId: unitIds[{ kilogram: "gram", liter: "milliliter", meter: "roll" }[unit]],
-          conversionFactor: unit === "meter" ? "25" : "0.001",
-        }];
+    for (const { site, zone, category, products } of groups) {
+      for (const [sku, name, description, base, onHand, brand, packs, noBarcode, inactive] of products) {
+        const packaging = packagingFor(packs ?? (base === "KG" ? { G: "0.001", TON: "1000" } : {}));
         const details = catalog.createProduct({
-          name, sku, description: demo,
-          categoryId: index < 7 ? section.id : reserve.id,
-          brandId: index % 3 === 2 ? null : brand.id,
-          baseUnitId: unitIds[unit],
-          allowDecimalQuantity: decimal,
-          ...(attribute && options ? {
-            productType: "with_variants",
-            variants: makeVariants(sku, attribute, options, packaging, nextBarcode),
-          } : {
-            productType: "simple",
-            packaging,
-            barcodes: [{ code: nextBarcode() }, { code: nextBarcode(), packagingUnitId: packaging[0].unitId }],
-          }),
+          sku, name, description, categoryId: categoryIds.get(category)!, brandId: brand ? brandIds[brand] : null,
+          baseUnitId: unitIds[base], productType: "simple", allowDecimalQuantity: units[base].dimension !== "count",
+          packaging, barcodes: noBarcode ? [] : barcodesFor(packaging),
         });
-        if (index === group.products.length - 1) catalog.deactivateProduct(details.product.id);
-        if (index >= 8) return; // Leave unstocked products for the missing-balance view.
-        const items = details.variants.length
-          ? details.variants.map(variant => ({ id: `v:${variant.id}`, packaging: variant.packaging[0].id }))
-          : [{ id: `p:${details.product.id}`, packaging: details.packaging[0].id }];
-        items.forEach(({ id, packaging: pack }, variantIndex) => {
-          const location = centralBins[groupIndex];
-          if (code === "PAPER") {
-            zeroLine = { item: id, location, quantity: "6" };
-            centralLines.push(zeroLine);
-          } else if (code === "RICE") {
-            centralLines.push({ item: id, location, quantity: "125375", packaging: pack });
-          } else {
-            const quantity = decimal ? `${22 + index}.125` : String(index === 1 ? 2 : 240 + variantIndex * 24);
-            centralLines.push({ item: id, location, quantity });
-          }
-          if (index % 2 === 0) retailLines.push({ item: id, location: retailBins[groupIndex], quantity: decimal ? "2.375" : String(12 + variantIndex) });
-          if (index % 3 === 0) coastalLines.push({ item: id, location: coastalBins[groupIndex], quantity: decimal ? "48.250" : "5" });
-        });
-      });
-    });
-    function post(kind: "receipt" | "issue", lines: StockLine[], reference: string) {
-      const { id } = inventory(actor, { op: "draft", kind, lines });
-      if (!id) throw new Error("Missing seed stock document ID");
-      inventory(actor, { op: "post", document: id, version: 1, command: `demo-opening-${reference}` });
+        if (inactive) catalog.deactivateProduct(details.product.id);
+        if (onHand !== null) opening.push({ sku, item: `p:${details.product.id}`, site, zone, onHand, packaging: details.packaging });
+      }
     }
-    post("receipt", centralLines, "central");
-    post("receipt", retailLines, "retail");
-    post("receipt", coastalLines, "alexandria");
-    if (!zeroLine) throw new Error("Missing seed zero-balance example");
-    post("issue", [zeroLine], "zero-balance");
-    if (inventory(actor, { op: "reconcile" }).rows?.length !== 0) throw new Error("Seed stock failed ledger reconciliation");
 
-    // Store dataset provenance in existing application metadata.
-    db.prepare("INSERT INTO app_metadata(key,value) VALUES ('development_seed',?)").run(demo);
+    for (const family of families) {
+      const { sku, name, description, category, zone, base, sizes } = family;
+      const variants = sizes.map(([suffix, weight, unit, packs]) => {
+        const packaging = packagingFor(packs);
+        return {
+          sku: `${sku}-${suffix}`, name: `${family.variantName} - ${weight}`,
+          baseUnitId: unitIds[unit], attributes: [{ name: "الوزن الصافي", value: weight }],
+          packaging, barcodes: barcodesFor(packaging),
+        };
+      });
+      const details = catalog.createProduct({
+        sku, name, description, categoryId: categoryIds.get(category)!, brandId: brandIds.NILE,
+        baseUnitId: unitIds[base], productType: "with_variants", allowDecimalQuantity: false, variants,
+      });
+      for (const [suffix, , , , onHand] of sizes) {
+        const variant = details.variants.find(entry => entry.sku === `${sku}-${suffix}`)!;
+        opening.push({ sku: variant.sku, item: `v:${variant.id}`, site: "FG", zone, onHand, packaging: variant.packaging });
+      }
+    }
+    catalog.deactivateCategory(categoryIds.get("RETIRED")!);
+    seedStock(opening, bins, unitIds, command => inventory(actor, command));
+
+    const metadata = db.prepare("INSERT INTO app_metadata(key,value) VALUES (?,?)");
+    metadata.run("development_seed", demo);
+    metadata.run("development_demo_company", JSON.stringify(company));
   });
 }
 

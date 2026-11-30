@@ -17,13 +17,15 @@ export type { WarehouseServices } from "./application/create-warehouses";
 export type { BranchInput, WarehouseInput, LocationInput } from "./application/context";
 export type { WarehouseAccess, WarehousePermission } from "./application/ports";
 
-export type LocationOperation = "receipt" | "issue" | "transfer" | "count" | "reversal";
+export type LocationOperation = "receipt" | "issue" | "transfer" | "adjustment" | "count" | "reversal";
 
 /** Read-only Inventory port; every read joins the invoking write transaction. */
 export interface WarehouseLocationPolicy {
   resolveLocation(id: string): import("./domain/entities").ResolvedLocation;
   /** A policy can return the validated location context for reuse by the caller. */
   assertLocationUsable(id: string, operation: LocationOperation): void | Pick<import("./domain/entities").ResolvedLocation, "location" | "warehouse">;
+  /** Optional resolver for one synchronous transaction whose Warehouse definitions stay stable. */
+  forStockTransaction?(): Pick<WarehouseLocationPolicy, "assertLocationUsable">;
   listStockableLocations(warehouseId?: string): readonly import("./domain/entities").ResolvedLocation[];
   /** Validates the warehouse and includes inactive stockable locations for reporting. */
   listInventoryLocationIds(warehouseId: string): readonly string[];

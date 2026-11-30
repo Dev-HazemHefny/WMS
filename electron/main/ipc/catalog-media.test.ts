@@ -88,11 +88,21 @@ afterEach(() => {
   jest.restoreAllMocks();
 });
 
+it("retains Catalog product boolean coercion and validation messages", async () => {
+  await expect(invoke(channels.products.create, { ...productInput, allowDecimalQuantity: "false" }))
+    .resolves.toMatchObject({ ok: true, data: { product: { allowDecimalQuantity: true } } });
+  await expect(invoke(channels.products.create, { ...productInput, sku: "BOOLEAN-FALSE", allowDecimalQuantity: false }))
+    .resolves.toMatchObject({ ok: true, data: { product: { allowDecimalQuantity: false } } });
+  await expect(invoke(channels.products.create, { ...productInput, categoryId: "" }))
+    .resolves.toEqual({ ok: false, error: { code: "VALIDATION_ERROR", message: "التصنيف مطلوب" } });
+});
+
 it("preserves the old product bytes when the stock-history base-unit constraint rejects an update", () => {
   const { product } = catalog.createProduct(productInput);
   const nextUnit = catalog.createUnit({ name: "Box", symbol: "bx", dimension: "count" });
-  db.prepare("INSERT INTO documents (id,kind,state,lines) VALUES ('fixture','receipt','draft',?)")
-    .run(JSON.stringify([{ item: "p:" + product.id, location: "fixture", quantity: "1" }]));
+  db.exec("INSERT INTO documents (id,kind,state) VALUES ('fixture','receipt','draft')");
+  db.prepare("INSERT INTO document_lines(document,ordinal,item,unresolved_source,quantity) VALUES('fixture',0,?,'fixture','1')")
+    .run("p:" + product.id);
   expect(() => catalog.updateProduct(product.id, {
     ...productInput, baseUnitId: nextUnit.id, imageDataUrl: sameFormat,
   })).toThrow(expect.objectContaining({ code: "CONSTRAINT" }));

@@ -170,7 +170,7 @@ it("persists an uninterrupted add-user operation and accepts the stored digest o
     roles: [{ operator: admin, role: "admin" }, { operator, role: "clerk" }, { operator, role: "supervisor" }],
     audit: [{ actor: admin, action: "add-user", target: operator }],
   });
-  expect(identity.capabilities(windowId)).toEqual({ authenticated: true, permissions: ["read", "warehouse", "warehouse.reparent"] });
+  expect(identity.capabilities(windowId)).toEqual({ authenticated: true, permissions: ["draft", "post", "read", "warehouse", "warehouse.reparent"] });
   for (const action of ["draft", "post", "read"]) identity.authorize(operator, action);
   expect(() => identity.authorize(operator, "manage-users")).toThrow(expect.objectContaining({ code: "FORBIDDEN" }));
 });

@@ -18,7 +18,7 @@ const benchmark = process.env.WMS_INVENTORY_BENCHMARK === "1" ? it : it.skip;
 const policyRuns = 101;
 const postRuns = 31;
 
-benchmark("measures inventory reports against a bounded synthetic schema-v8 database", () => {
+benchmark("measures inventory reports against a bounded synthetic schema-v9 database", () => {
   const db = new Database(":memory:");
   try {
     runMigrations(db);
@@ -49,10 +49,12 @@ benchmark("measures inventory reports against a bounded synthetic schema-v8 data
         INSERT INTO products(id,name,sku,category_id,base_unit_id,product_type,allow_decimal_quantity,status,created_at,updated_at)
         VALUES (?,?,?,?,?,'simple',1,'active',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`);
       const insertBalance = db.prepare("INSERT INTO balances(item,location,qty) VALUES (?,?,?)");
+      const insertLine = db.prepare(`INSERT INTO document_lines(document,ordinal,item,source,quantity,base)
+        VALUES ('fixture',?,?,?,'0.001',1)`);
       const insertMovement = db.prepare(`
         INSERT INTO movements(document,line,item,location,delta,snapshot) VALUES ('fixture',?,?,?,1,'{}')`);
       db.exec(`
-        INSERT INTO documents(id,kind,state,lines) VALUES ('fixture','receipt','draft','[]');
+        INSERT INTO documents(id,kind,state) VALUES ('fixture','receipt','draft');
         INSERT INTO operators VALUES ('actor','Benchmark','synthetic');
         INSERT INTO operator_roles VALUES ('actor','admin');`);
       let line = 0;
@@ -64,7 +66,10 @@ benchmark("measures inventory reports against a bounded synthetic schema-v8 data
           const location = `location-${(index * 7 + offset) % locations}`;
           const count = item === hotItem && location === hotLocation ? hotMovements : regularMovements;
           insertBalance.run(item, location, count);
-          for (let entry = 0; entry < count; entry++) insertMovement.run(++line, item, location);
+          for (let entry = 0; entry < count; entry++) {
+            insertLine.run(++line, item, location);
+            insertMovement.run(line, item, location);
+          }
         }
       }
       db.exec("UPDATE documents SET state='posted' WHERE id='fixture'");

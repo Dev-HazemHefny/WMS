@@ -1,4 +1,5 @@
-import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { createContext, useContext } from "react";
+import { useKeyedRequest, useRequestError } from "../shared/hooks/use-keyed-request";
 import { failureCode } from "../warehouses/model";
 
 export type AccessError = "AUTH_REQUIRED" | "FORBIDDEN";
@@ -23,34 +24,13 @@ export type InventoryRequest<T> = RequestState<T> | { status: "idle" };
 
 export function useInventoryRequest<T>(key: string | null, load: (signal: AbortSignal) => Promise<T>) {
   const onDenied = useContext(InventoryAccessContext);
-  const [revision, setRevision] = useState(0);
-  const requestToken = useMemo(() => ({}), [key, revision]);
-  const [settled, setSettled] = useState<{ token: object; state: RequestState<T> }>();
-  const loader = useRef(load);
-  loader.current = load;
-
-  useEffect(() => {
-    if (key === null) return;
-    const controller = new AbortController();
-    const { signal } = controller;
-    const request = loader.current;
-    // StrictMode can clean up the initial effect before it needs to issue IPC.
-    void Promise.resolve().then(async () => {
-      if (signal.aborted) return;
-      try {
-        const data = await request(signal);
-        if (!signal.aborted) setSettled({ token: requestToken, state: { status: "success", data } });
-      } catch (error) {
-        if (signal.aborted) return;
-        const code = failureCode(error);
-        if (code === "AUTH_REQUIRED" || code === "FORBIDDEN") onDenied(code);
-        setSettled({ token: requestToken, state: { status: "error", message: requestError(error) } });
-      }
-    });
-    return () => controller.abort();
-  }, [key, onDenied, requestToken]);
-
-  const state: InventoryRequest<T> = key === null ? { status: "idle" }
-    : settled?.token === requestToken ? settled.state : { status: "loading" };
-  return { state, retry: () => setRevision(value => value + 1) };
+  const request = useKeyedRequest(key, load);
+  useRequestError(request.state, error => {
+    const code = failureCode(error);
+    if (code === "AUTH_REQUIRED" || code === "FORBIDDEN") onDenied(code);
+  });
+  const state: InventoryRequest<T> = request.state.status === "error"
+    ? { status: "error", message: requestError(request.state.error) }
+    : request.state;
+  return { ...request, state };
 }

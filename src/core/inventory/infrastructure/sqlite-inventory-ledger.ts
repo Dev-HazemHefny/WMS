@@ -3,6 +3,7 @@ import { AppError } from "../../shared/errors/app-error";
 import type { InventoryLedgerReader, MovementQuery } from "../application/ledger-reader";
 import type { StockBalanceRequest } from "../application/query-contracts";
 import type { StockBalanceDelta } from "../domain/StockMovementPlan";
+import type { StockDocumentType } from "../../../shared/inventory/operations";
 
 interface Movement {
   movementId: bigint;
@@ -25,7 +26,7 @@ function integer(value: unknown): bigint {
 
 /** Shared by application reads and the legacy commands on the caller's connection. */
 export function createSqliteInventoryLedger(db: Database.Database) {
-  function listMovements({ itemId, locationId, beforeMovementId, limit }: MovementQuery): Movement[] {
+  function listMovements({ itemId, locationId, beforeMovementId, limit, includeDocument }: MovementQuery) {
     const clauses = ["item = ?"];
     const params: (string | number | bigint)[] = [itemId];
     if (locationId !== undefined) {
@@ -36,10 +37,33 @@ export function createSqliteInventoryLedger(db: Database.Database) {
       clauses.push("id < ?");
       params.push(beforeMovementId);
     }
-    return db.prepare<typeof params, Movement>(`
+    const movements = db.prepare<typeof params, Movement>(`
       SELECT id AS movementId, document AS documentId, item AS itemId, location AS locationId, delta, snapshot
       FROM movements WHERE ${clauses.join(" AND ")} ORDER BY id DESC LIMIT ?
     `).safeIntegers().all(...params, limit).map(row => ({ ...row, delta: integer(row.delta) }));
+    if (!includeDocument || !movements.length) return movements;
+    const ids = [...new Set(movements.map(row => row.documentId))];
+    const metadata = db.prepare<[string], {
+      id: string; type: StockDocumentType; actorId: string | null; at: string | null;
+    }>(`
+      WITH selected AS (
+        SELECT d.id,upper(coalesce(o.kind,d.kind)) type,
+          CASE WHEN d.original IS NULL THEN 'post' ELSE 'reverse' END action
+        FROM documents d LEFT JOIN documents o ON o.id=d.original
+        WHERE d.id IN (SELECT value FROM json_each(?))
+      ), events AS (
+        SELECT a.target,max(a.id) id FROM audit a
+        JOIN selected d ON d.id=a.target AND d.action=a.action GROUP BY a.target
+      )
+      SELECT d.id,d.type,a.actor actorId,a.at FROM selected d
+      LEFT JOIN events e ON e.target=d.id LEFT JOIN audit a ON a.id=e.id
+    `).all(JSON.stringify(ids));
+    const documents = new Map(metadata.map(row => [row.id, row]));
+    return movements.map(row => {
+      const doc = documents.get(row.documentId);
+      return { ...row, documentType: doc?.type ?? null,
+        posted: doc?.actorId && doc.at ? { actorId: doc.actorId, at: doc.at } : null };
+    });
   }
 
   function movementsForCompensation(id: string) {

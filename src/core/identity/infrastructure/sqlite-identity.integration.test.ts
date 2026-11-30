@@ -46,7 +46,7 @@ it("authenticates a reopened legacy account without rewriting its digest or norm
   await expect(identity.login(1, "legacy", password.trim(), false)).rejects.toMatchObject({ code: "INVALID_LOGIN" });
   await identity.login(1, "legacy", password, false);
   expect(identity.actor(1)).toBe("legacy-id");
-  expect(identity.capabilities(1)).toEqual({ authenticated: true, permissions: ["read", "warehouse", "warehouse.reparent"] });
+  expect(identity.capabilities(1)).toEqual({ authenticated: true, permissions: ["count", "draft", "post", "read", "reverse", "warehouse", "warehouse.reparent"] });
   for (const action of ["read", "draft", "post", "reverse", "count"]) identity.authorize("legacy-id", action);
   expect(() => identity.authorize("legacy-id", "manage-users")).toThrow(expect.objectContaining({ code: "FORBIDDEN" }));
   expect(rows()).toMatchObject({ operators: [{ id: "legacy-id", digest }], audit: [] });

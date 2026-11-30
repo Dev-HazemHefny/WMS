@@ -5,6 +5,7 @@ import { IPC_CHANNELS } from "@shared/ipc/channels";
 import type { InventoryQueryApi } from "@shared/ipc/contracts";
 import {
   inventoryHistorySchema,
+  listStockBalancesSchema,
   stockBalanceSchema,
   stockItemSchema,
   warehouseStockSchema,
@@ -42,6 +43,7 @@ export function registerInventoryHandlers(createQueries: (windowId: number) => Q
       });
     }
 
+    register("listStockBalances", listStockBalancesSchema, (queries, input) => queries.listStockBalances(input));
     register("getStockBalance", stockBalanceSchema, (queries, input) => queries.getStockBalance(input));
     register("getStockItemStock", stockItemSchema, (queries, input) => queries.getStockItemStock(input));
     register("getWarehouseStock", warehouseStockSchema, (queries, input) => queries.getWarehouseStock(input));

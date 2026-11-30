@@ -1,3 +1,6 @@
+import { assertNoActiveCountUsage } from "./active-count-usage";
+import type { CatalogCountUsage } from "../public";
+import type { UnitOfWork } from "./ports";
 import type { Page, PageQuery, Unit, UnitInput } from "../../../shared/catalog/types";
 import { DomainError } from "../domain/errors";
 import type { UnitRepository } from "../domain/repositories";
@@ -5,7 +8,7 @@ import { assertCanDeleteReferenced } from "../domain/product-rules";
 import { parseOptionalText, parseRequiredText, parseSymbol } from "../domain/values";
 import type { Clock, IdGenerator } from "./ports";
 
-export function createUnitUseCases(deps: { units: UnitRepository; clock: Clock; ids: IdGenerator }) {
+export function createUnitUseCases(deps: { units: UnitRepository; clock: Clock; ids: IdGenerator; uow: UnitOfWork; countUsage?: CatalogCountUsage }) {
   const requireUnit = (id: string): Unit => {
     const unit = deps.units.findById(id);
     if (!unit) throw new DomainError("UNIT_NOT_FOUND", "وحدة القياس غير موجودة");
@@ -63,11 +66,14 @@ export function createUnitUseCases(deps: { units: UnitRepository; clock: Clock; 
       return unit;
     },
     deactivateUnit(id: string): Unit {
-      const current = requireUnit(id);
-      if (current.status === "inactive") return current;
-      const unit = { ...current, status: "inactive" as const, updatedAt: deps.clock.nowIso() };
-      deps.units.update(unit);
-      return unit;
+      return deps.uow.run(() => {
+        const current = requireUnit(id);
+        if (current.status === "inactive") return current;
+        assertNoActiveCountUsage(deps.countUsage, "unit", id);
+        const unit = { ...current, status: "inactive" as const, updatedAt: deps.clock.nowIso() };
+        deps.units.update(unit);
+        return unit;
+      });
     },
     deleteUnit(id: string): void {
       requireUnit(id);

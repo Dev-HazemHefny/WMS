@@ -18,7 +18,7 @@ let identity:ReturnType<typeof createSqliteIdentity>;
 let services:ReturnType<typeof createSqliteWarehouses>;
 let gateway:ReturnType<typeof createInventoryWarehouseGateway>;
 let execute:ReturnType<typeof createInventory>;
-const tables=["branches","warehouses","locations","documents","document_items","movements","balances","count_locks","count_expected","reviewed_counts","receipts","audit"];
+const tables=["branches","warehouses","locations","documents","document_lines","count_sessions","count_lines","movements","balances","count_locks","count_expected","reviewed_counts","receipts","audit"];
 function open() {
   db=initializeDatabase(root);
   identity=createSqliteIdentity(db);
@@ -165,7 +165,7 @@ it("validates an empty count on review and posting, preserving state and lock on
   cmd({op:"review",document:count,version:1});
   db.prepare("UPDATE locations SET status='inactive' WHERE id=?").run(source);
   rejected(()=>post(count,2),"LOCATION_INACTIVE");
-  expect(db.prepare("SELECT state,version FROM documents WHERE id=?").get(count)).toEqual({state:"review",version:2});
+  expect(db.prepare("SELECT state,version FROM count_sessions WHERE id=?").get(count)).toEqual({state:"review",version:2});
   expect(db.prepare("SELECT location FROM count_locks WHERE document=?").pluck().get(count)).toBe(source);
   cmd({op:"cancel",document:count,version:2});
   expect(db.prepare("SELECT 1 FROM count_locks").get()).toBeUndefined();
@@ -255,7 +255,8 @@ it("reverses a packaged receipt using its stored conversion after the factor cha
   expect(originalMovement).toMatchObject({ delta: 1250n });
   expect(movement.get(reversal)).toEqual({ ...originalMovement, delta: -1250n });
   expect(cmd({ op: "balances" }).rows).toEqual([{ item, location: source, thousandths: "0" }]);
-  expect(db.prepare("SELECT state FROM documents WHERE id=?").pluck().get(original)).toBe("posted");
+  expect(db.prepare("SELECT state FROM documents WHERE id=?").pluck().get(original)).toBe("reversed");
+  expect(cmd({ op: "documents" }).rows).toContainEqual(expect.objectContaining({ id: original, state: "posted" }));
 });
 
 it("checks count authorization before returning a previously committed count result", () => {

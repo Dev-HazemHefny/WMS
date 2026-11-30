@@ -27,9 +27,14 @@ app.once("browser-window-created",(_event,win)=>{
      if(!(await api.warehouses.locations.tree({warehouseId:saved.warehouse,parentId:saved.shelf})).some(node=>node.id===saved.nested))throw Error("Lost nested location after restart");
      const stock=api.inventory.execute;
      const document=(await stock({op:"documents"})).rows.find(d=>d.kind==="receipt").id;
-     await stock({op:"post",document,version:1,command:"smoke"});
+     await api.inventory.postDocument({document,version:1,command:"smoke"});
+     const count=await api.inventory.getCountSession({session:saved.count});
+     if(count.status!=="POSTED"||count.adjustmentStatus!=="REVERSED"||
+       (await api.inventory.getDocument({document:saved.compensation})).originalDocumentId!==saved.count)throw Error("Lost count and compensation history after restart");
+     await api.inventory.postCountSession({session:saved.count,version:2,command:"empty-count"});
+     if((await api.inventory.reverseDocument({document:saved.count,command:"empty-reverse"})).id!==saved.compensation)throw Error("Lost cross-API reversal receipt");
      if((await stock({op:"balances"})).rows[0].thousandths!=="10000" || (await stock({op:"reconcile"})).rows.length)throw Error("Restart retry changed stock");
-     return {restart:true,hierarchyPersistence:true};
+     return {restart:true,hierarchyPersistence:true,stockOperationPersistence:true};
    })()` : `(async()=>{
     const api=window.warehouse;
     if(!await api.identity.setupRequired())throw Error("Unexpected initialized profile");
@@ -58,11 +63,15 @@ app.once("browser-window-created",(_event,win)=>{
     const start=performance.now();
     await stock({op:"post",document,version:1,command:"smoke"});const postMs=performance.now()-start;
     await stock({op:"post",document,version:1,command:"smoke"});
+    hierarchy.count=(await api.inventory.startCountSession({location:nested.id})).id;
+    await api.inventory.reviewCountSession({session:hierarchy.count,version:1});
+    await api.inventory.postCountSession({session:hierarchy.count,version:2,command:"empty-count"});
+    hierarchy.compensation=(await stock({op:"reverse",document:hierarchy.count,command:"empty-reverse"})).id;
     if((await stock({op:"balances"})).rows[0].thousandths!=="10000"||(await stock({op:"reconcile"})).rows.length)throw Error("Inventory mismatch");
     await api.identity.add({name:"reader",password:"other-test-password",roles:["clerk"]});
     await api.identity.login({name:"reader",password:"other-test-password",setup:false});
     const readerCapabilities=await api.identity.getCapabilities();
-    if(!readerCapabilities.authenticated || JSON.stringify(readerCapabilities.permissions)!=='["read"]')throw Error("Stale admin capabilities after switch");
+    if(!readerCapabilities.authenticated || JSON.stringify(readerCapabilities.permissions)!=='["draft","read"]')throw Error("Stale admin capabilities after switch");
     let warehouseDenied=false;
     try{await api.warehouses.branches.create({code:"FORBIDDEN",name:"Forbidden"})}catch(e){if(!String(e).includes("الصلاحية غير متاحة"))throw e;warehouseDenied=true}
     if(!warehouseDenied || (await api.warehouses.branches.list({search:"Forbidden"})).total!==0)throw Error("Warehouse RBAC failed");

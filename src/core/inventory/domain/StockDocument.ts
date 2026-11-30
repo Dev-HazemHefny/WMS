@@ -1,16 +1,10 @@
 import { AppError } from "../../shared/errors/app-error";
+import type { StockLineInput } from "../../../shared/inventory/stock-input";
 
-export type StockDocumentType = "RECEIPT" | "ISSUE" | "TRANSFER" | "ADJUSTMENT";
-export type StockDocumentStatus = "DRAFT" | "POSTED" | "CANCELLED" | "REVERSED";
+import type { StockDocumentType, StockDocumentStatus } from "../../../shared/inventory/operations";
+export type { StockDocumentType, StockDocumentStatus } from "../../../shared/inventory/operations";
 
-export interface StockDocumentLine {
-  readonly item: string;
-  readonly location: string;
-  readonly destination?: string;
-  readonly quantity: string;
-  readonly packaging?: string;
-  readonly adjustment?: "INCREASE" | "DECREASE";
-}
+export type StockDocumentLine = StockLineInput;
 
 export interface StockDocument {
   readonly id: string;

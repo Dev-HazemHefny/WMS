@@ -17,8 +17,8 @@ let services: ReturnType<typeof createSqliteWarehouses>;
 let usage: ReturnType<typeof createSqliteLocationUsage>;
 let inventory: ReturnType<typeof createInventory>;
 let branchId: string, warehouseId: string, item: string;
-const allTables = ["branches","warehouses","locations","documents","document_items","movements","balances","count_locks","count_expected","reviewed_counts","receipts","audit"];
-const stockTables = ["documents","document_items","movements","balances","count_locks","count_expected","reviewed_counts","receipts"];
+const allTables = ["branches","warehouses","locations","documents","document_lines","count_sessions","count_lines","movements","balances","count_locks","count_expected","reviewed_counts","receipts","audit"];
+const stockTables = ["documents","document_lines","count_sessions","count_lines","movements","balances","count_locks","count_expected","reviewed_counts","receipts"];
 function state(tables = allTables) {
   return Object.fromEntries(tables.map(table => [table,db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).safeIntegers().all()]));
 }
@@ -124,7 +124,7 @@ describe("branch and warehouse services", () => {
     rejected(()=>services.setWarehouseStatus(warehouseId,"inactive",1),"PENDING_DOCUMENTS");
     inventory(identity.actor(1),{op:"cancel",document,version:1});
     const count = inventory(identity.actor(1),{op:"count",location:defaultId}).id!;
-    expect(db.prepare("SELECT lines FROM documents WHERE id=?").pluck().get(count)).toBe("[]");
+    expect(db.prepare("SELECT lines FROM inventory_documents WHERE id=?").pluck().get(count)).toBe("[]");
     rejected(()=>services.setWarehouseStatus(warehouseId,"inactive",1),"COUNT_ACTIVE");
     inventory(identity.actor(1),{op:"cancel",document:count,version:1});
     receive(defaultId);

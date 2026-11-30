@@ -71,6 +71,10 @@ export function createSqliteBalanceReader(
   }
 
   return {
+    listBalances() {
+      return read(() => db.prepare<[], BalanceRow>(`${selectBalances} ORDER BY b.item, b.location`)
+        .safeIntegers().all().map(mapBalance));
+    },
     findByIdentity(identity) {
       return read(() => {
         const row = db.prepare<[string, string], BalanceRow>(`${selectBalances} WHERE b.item = ? AND b.location = ?`)

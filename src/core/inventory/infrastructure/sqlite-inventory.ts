@@ -8,9 +8,16 @@ import {
   type StockResult,
 } from "../../../shared/ipc/stock";
 import { AppError } from "../../shared/errors/app-error";
-import { createStockPostingService, isStockPostingCommand } from "../application/stock-posting";
+import { createStockPostingService } from "../application/stock-posting";
+import { postingPermission, type PostingCommand } from "../application/stock-posting-command";
 import { createSqliteStockPostingRepository } from "./sqlite-stock-posting";
 import { createSqliteInventoryLedger } from "./sqlite-inventory-ledger";
+import { createStockOperationReads } from "../application/stock-operation-reads";
+import { createSqliteStockOperationReader } from "./sqlite-stock-operation-reader";
+
+function isStockPostingCommand(command: StockCommand): command is Extract<StockCommand, PostingCommand> {
+  return Object.hasOwn(postingPermission, command.op);
+}
 
 function fail(code: string): never {
   throw new AppError(code, code);
@@ -50,7 +57,13 @@ export function createInventory(
       return db.transaction(work).immediate();
     },
   };
-  const postStock = createStockPostingService({ repository, transaction, authorize, catalog, warehouses, newDocumentId: randomUUID });
+  const posting = createStockPostingService({ repository, transaction, authorize, catalog, warehouses, newDocumentId: randomUUID });
+  const postStock = posting.execute;
+  const stockOperations = {
+    ...posting,
+    ...createStockOperationReads(createSqliteStockOperationReader(db, repository), authorize,
+      work => db.transaction(work)()),
+  };
 
   function execute(actor: string, cmd: Exclude<StockCommand, Parameters<typeof postStock>[1]>): StockResult {
     authorize(actor, permission[cmd.op]);
@@ -67,7 +80,11 @@ export function createInventory(
       case "places": return {rows:warehouses.places()};
       case "documents":
         return {
-          rows: rows("SELECT d.*,l.location FROM documents d LEFT JOIN count_locks l ON l.document=d.id ORDER BY d.state IN ('draft','review') DESC,d.rowid DESC LIMIT 200"),
+          rows: rows(`SELECT id,kind,state,version,lines,original,location FROM inventory_documents legacy
+            WHERE kind <> 'adjustment' AND NOT EXISTS (
+              SELECT 1 FROM inventory_documents source WHERE source.id=legacy.original AND source.kind='adjustment'
+            )
+            ORDER BY state IN ('draft','review') DESC,display_order DESC LIMIT 200`),
         };
       case "balances":
         return {
@@ -100,7 +117,7 @@ export function createInventory(
       case "details": {
         const doc = repository.findDocument(cmd.document) ?? fail("DOCUMENT_NOT_FOUND");
         if(doc.kind==="count")return {rows:rows("SELECT k.item,CAST(e.expected AS TEXT) expected,CAST(c.base AS TEXT) counted FROM (SELECT item FROM count_expected WHERE document=? UNION SELECT item FROM reviewed_counts WHERE document=?) k LEFT JOIN count_expected e ON e.document=? AND e.item=k.item LEFT JOIN reviewed_counts c ON c.document=? AND c.item=k.item",doc.id,doc.id,doc.id,doc.id)};
-        return {rows:JSON.parse(doc.lines)};
+        return { rows: doc.lines.map(line => ({ ...line })) };
       }
       // Warehouse services own their audit event; do not also emit an Inventory one.
       case "branch": return {id:warehouses.createBranch(actor,cmd.name)};
@@ -109,13 +126,14 @@ export function createInventory(
     }
   }
 
-  return (actor: string, input: StockCommand): StockResult => {
+  function legacyExecute(actor: string, input: StockCommand): StockResult {
     const command = commands.parse(input);
-    if (isStockPostingCommand(command)) return postStock(actor, command);
+    if (isStockPostingCommand(command)) return { id: postStock(actor, command).id };
     if (command.op === "rebuild") {
       authorize(actor, "restore");
       backupBeforeRepair();
     }
     return transaction.immediate(() => execute(actor, command));
-  };
+  }
+  return Object.assign(legacyExecute, { stockOperations });
 }

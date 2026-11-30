@@ -2,7 +2,7 @@ import type Database from "better-sqlite3";
 import { Quantity } from "../../../shared/catalog/quantity";
 import { ConversionFactor } from "../../../shared/catalog/conversion";
 import { AppError } from "../../shared/errors/app-error";
-import type { StockLine } from "../../../shared/ipc/stock";
+import type { StockLineInput } from "../../../shared/inventory/stock-input";
 import type { StockCatalog, StockItemDirectory } from "../public";
 function fail(code: string): never {
   throw new AppError(code, code);
@@ -16,7 +16,7 @@ const selectStockItem = `SELECT coalesce(v.base_unit_id,p.base_unit_id) unit,
 export function createStockCatalog(db: Database.Database): StockCatalog & StockItemDirectory {
   const get = <T>(sql: string, ...args: unknown[]) =>
     db.prepare(sql).get(...args) as T | undefined;
-  function resolveStockItem(line: StockLine, count: boolean) {
+  function resolveStockItem(line: StockLineInput, count: boolean) {
     const owner =
       get<{
         unit: string;

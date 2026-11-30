@@ -1,17 +1,17 @@
 import { z } from "zod";
-const id = z.string().min(1).max(160);
+import { STOCK_LINE_LIMIT, stockId as id, stockQuantity, stockVersion } from "../inventory/stock-validation";
 const name = z.string().trim().min(1).max(120);
 const line = z
   .object({
     item: id,
     location: id,
     destination: id.optional(),
-    quantity: z.string().max(40),
+    quantity: stockQuantity,
     packaging: id.optional(),
   })
   .strict();
 export type StockLine = z.infer<typeof line>;
-const versioned = { document: id, version: z.number().int().positive() };
+const versioned = { document: id, version: stockVersion };
 export const commands = z.discriminatedUnion("op", [
   z.object({ op: z.literal("branch"), name }),
   z.object({ op: z.literal("warehouse"), branch: id, name }),
@@ -19,12 +19,12 @@ export const commands = z.discriminatedUnion("op", [
   z.object({
     op: z.literal("draft"),
     kind: z.enum(["receipt", "issue", "transfer"]),
-    lines: z.array(line).min(1).max(1000),
+    lines: z.array(line).min(1).max(STOCK_LINE_LIMIT),
   }),
   z.object({
     op: z.literal("edit"),
     ...versioned,
-    lines: z.array(line).max(1000),
+    lines: z.array(line).max(STOCK_LINE_LIMIT),
   }),
   z.object({ op: z.literal("cancel"), ...versioned }),
   z.object({ op: z.literal("post"), ...versioned, command: id }),

@@ -19,6 +19,7 @@ import { createSqliteWarehouses } from "@core/warehouses/infrastructure/create-s
 import { registerIdentityHandlers } from "./identity-handlers";
 import { registerRecoveryHandlers } from "./recovery-handlers";
 import { registerInventoryHandlers } from "./inventory-handlers";
+import { registerStockOperationHandlers } from "./stock-operation-handlers";
 
 export function registerIpcHandlers(
   db: Database.Database,
@@ -57,6 +58,7 @@ export function registerIpcHandlers(
     bind("inventory:execute", commands, (cmd, w) =>
       inventory(identity.actor(w), cmd),
     );
+    own(registerStockOperationHandlers(inventory.stockOperations, identity.actor, identity.authorize));
     own(registerRecoveryHandlers(db, identity));
     own(registerCatalogHandlers(catalog, identity, db));
     own(registerInventoryHandlers(windowId => createSqliteInventoryQueries(

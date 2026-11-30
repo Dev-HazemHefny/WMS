@@ -1,8 +1,10 @@
 import { architectureV2 } from "./architecture-v2";
 import Database from "better-sqlite3";
 import { phase3 } from "./phase3";
+import { normalizeStock } from "./normalized-stock";
+import { finishNormalizedStock, prepareNormalizedStock } from "./normalized-stock-schema";
 
-export const CURRENT_SCHEMA_VERSION = 8;
+export const CURRENT_SCHEMA_VERSION = 9;
 
 interface Migration {
   version: number;
@@ -224,6 +226,7 @@ const migrations: Migration[] = [
     UPDATE app_metadata SET value='8',updated_at=CURRENT_TIMESTAMP WHERE key='schema_version';
     `,
   },
+  { version: 9, name: "normalized_stock_persistence", up: prepareNormalizedStock + finishNormalizedStock },
 ];
 
 // Validate each database against the definitions for its applied version.
@@ -241,6 +244,11 @@ export function verifySchema(db: Database.Database): number {
   if (!version || history.length !== version || history.some((row,index) => row.version !== index+1 || row.name !== migrations[index]?.name)) {
     throw new Error("Incompatible migration history");
   }
+  verifyDefinitions(db, version);
+  return version;
+}
+
+function verifyDefinitions(db: Database.Database, version: number): void {
   if (!definitions.has(version)) {
     const reference = new Database(":memory:");
     try {
@@ -256,24 +264,33 @@ export function verifySchema(db: Database.Database): number {
     if (definition.get(expected.name) !== expected.sql)
       throw new Error(`Incompatible schema v${version}: ${expected.name}`);
   }
+  if (version >= 9) {
+    const names = new Set(definitions.get(version)!.map(row => row.name));
+    for (const row of db.prepare("SELECT name FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'").iterate() as Iterable<{name:string}>) {
+      if (!names.has(row.name)) throw new Error(`Incompatible schema v${version}: unexpected ${row.name}`);
+    }
+  }
   if (version >= 4 && db.prepare("SELECT value FROM app_metadata WHERE key='schema_version'").pluck().get() !== String(version)) {
     throw new Error("Incompatible schema metadata");
   }
-  return version;
 }
 
 export function verifyDatabase(db: Database.Database): number {
   const version = verifySchema(db);
   if (!version) throw new Error("Invalid database integrity: schema has not been initialized");
+  verifyIntegrity(db, version);
+  return version;
+}
+
+function verifyIntegrity(db: Database.Database, version: number) {
   const integrity = db.pragma("integrity_check", { simple: true });
   if (integrity !== "ok") throw new Error(`Invalid database integrity: ${integrity}`);
-  const [violation] = db.pragma("foreign_key_check") as { table: string; parent: string }[];
-  if (violation) throw new Error(`Invalid database foreign keys: ${violation.table} references ${violation.parent}`);
+  const violation = db.prepare<[], { table: string; parent: string; rowid: bigint }>("PRAGMA foreign_key_check").safeIntegers().get();
+  if (violation) throw new Error(`Invalid database foreign keys: ${violation.table} references ${violation.parent} (rowid ${violation.rowid})`);
   if (version >= 7 && db.prepare(`SELECT w.id FROM warehouses w LEFT JOIN locations l ON l.warehouse=w.id AND l.is_default=1
       GROUP BY w.id HAVING count(l.id)<>1 OR min(l.is_stockable)<>1 OR count(l.parent_id)<>0`).get()) {
     throw new Error("Warehouse must have one stockable default root");
   }
-  return version;
 }
 
 export interface UpgradeOptions {
@@ -288,46 +305,55 @@ export function runMigrations(
 ): void {
   if (!Number.isInteger(targetVersion) || targetVersion < 1 || targetVersion > CURRENT_SCHEMA_VERSION) throw new Error("Unsupported migration target");
   const initialVersion = verifySchema(db);
-  if (initialVersion) verifyDatabase(db);
-  if (initialVersion && initialVersion < 7 && targetVersion >= 7) {
+  if (initialVersion) verifyIntegrity(db, initialVersion);
+  if (initialVersion && ((initialVersion < 7 && targetVersion >= 7) || (initialVersion < 9 && targetVersion >= 9))) {
     if (!options) throw new Error("Verified upgrade backup required");
     options.beforeUpgrade();
   }
   db.pragma("foreign_keys=ON");
-  db.exec(migrations[0].up);
+  const applyPending = () => {
+    db.exec(migrations[0].up);
 
-  const getApplied = db.prepare(
-    "SELECT version FROM schema_migrations WHERE version = ?",
-  );
-  const insertApplied = db.prepare(
-    "INSERT INTO schema_migrations (version, name) VALUES (?, ?)",
-  );
+    const getApplied = db.prepare(
+      "SELECT version FROM schema_migrations WHERE version = ?",
+    );
+    const insertApplied = db.prepare(
+      "INSERT INTO schema_migrations (version, name) VALUES (?, ?)",
+    );
 
-  for (const migration of migrations) {
-    if (migration.version > targetVersion) break;
-    const alreadyApplied = getApplied.get(migration.version);
-    if (alreadyApplied) continue;
+    for (const migration of migrations) {
+      if (migration.version > targetVersion) break;
+      if (getApplied.get(migration.version)) continue;
 
-    const apply = db.transaction(() => {
-      if (migration.version === 6) {
-        const invalid = db
-          .prepare(
-            "SELECT v.id FROM product_variants v JOIN products p ON p.id=v.product_id WHERE p.product_type<>'with_variants' UNION ALL SELECT b.id FROM barcodes b JOIN product_packaging_units u ON u.id=b.product_packaging_unit_id WHERE u.product_id IS NOT b.product_id UNION ALL SELECT b.id FROM barcodes b JOIN product_variant_packaging_units u ON u.id=b.variant_packaging_unit_id WHERE u.variant_id IS NOT b.variant_id LIMIT 1",
-          )
-          .get() as { id: string } | undefined;
-        if (invalid) throw new Error("Invalid catalog owner: " + invalid.id);
-      }
-      if (migration.version === 7) {
-        for (const table of ["branches", "warehouses", "locations"]) {
-          if (db.prepare(`SELECT 1 FROM ${table} WHERE id IS NULL OR length(trim(id))=0`).get()) {
-            throw new Error("Invalid historical identity: " + table);
+      const apply = db.transaction(() => {
+        if (migration.version === 6) {
+          const invalid = db
+            .prepare(
+              "SELECT v.id FROM product_variants v JOIN products p ON p.id=v.product_id WHERE p.product_type<>'with_variants' UNION ALL SELECT b.id FROM barcodes b JOIN product_packaging_units u ON u.id=b.product_packaging_unit_id WHERE u.product_id IS NOT b.product_id UNION ALL SELECT b.id FROM barcodes b JOIN product_variant_packaging_units u ON u.id=b.variant_packaging_unit_id WHERE u.variant_id IS NOT b.variant_id LIMIT 1",
+            )
+            .get() as { id: string } | undefined;
+          if (invalid) throw new Error("Invalid catalog owner: " + invalid.id);
+        }
+        if (migration.version === 7) {
+          for (const table of ["branches", "warehouses", "locations"]) {
+            if (db.prepare(`SELECT 1 FROM ${table} WHERE id IS NULL OR length(trim(id))=0`).get()) {
+              throw new Error("Invalid historical identity: " + table);
+            }
           }
         }
-      }
-      db.exec(migration.up);
-      insertApplied.run(migration.version, migration.name);
-      if (migration.version >= 7) verifyDatabase(db);
-    });
-    apply();
-  }
+        if (migration.version === 9) {
+          normalizeStock(db);
+          verifyDefinitions(db, 9);
+          verifyIntegrity(db, 9);
+        } else {
+          db.exec(migration.up);
+        }
+        insertApplied.run(migration.version, migration.name);
+        if (migration.version === 7 || migration.version === 8) verifyDatabase(db);
+      });
+      apply();
+    }
+  };
+  if (targetVersion === 9 && initialVersion < 9) db.transaction(applyPending).immediate();
+  else applyPending();
 }

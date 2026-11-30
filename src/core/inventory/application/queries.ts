@@ -1,7 +1,7 @@
 import type { z } from "zod";
 import { formatScaledQuantity } from "@shared/catalog/quantity";
 import {
-  inventoryHistorySchema, stockBalanceSchema, stockItemSchema, warehouseStockSchema,
+  inventoryHistorySchema, listStockBalancesSchema, stockBalanceSchema, stockItemSchema, warehouseStockSchema,
 } from "@shared/inventory/schemas";
 import type { StockItemDirectory } from "../../catalog/public";
 import { AppError } from "../../shared/errors/app-error";
@@ -11,7 +11,7 @@ import type { InventoryBalanceReader } from "../domain/repositories";
 import type { InventoryLedgerReader } from "./ledger-reader";
 import type {
   AvailableQuantityResult, BalanceConsistencyResult, InventoryHistoryRequest, InventoryHistoryResult,
-  LocationStock, StockBalanceRequest, StockBalanceResult, StockItemRequest, StockItemStockResult,
+  ListStockBalancesRequest, LocationStock, StockBalanceRequest, StockBalanceResult, StockItemRequest, StockItemStockResult,
   WarehouseStockRequest, WarehouseStockResult,
 } from "./query-contracts";
 
@@ -31,7 +31,7 @@ function mapBalance({ identity, quantity }: StockBalance): LocationStock {
 export function createInventoryQueries(deps: {
   catalog: StockItemDirectory;
   warehouses: Pick<WarehouseLocationPolicy, "resolveLocation">;
-  balances: Pick<InventoryBalanceReader, "findByIdentity" | "findByStockItem" | "findByWarehouse">;
+  balances: Pick<InventoryBalanceReader, "listBalances" | "findByIdentity" | "findByStockItem" | "findByWarehouse">;
   ledger: InventoryLedgerReader;
   /** The host resolves the trusted session and enforces read access before invoking work. */
   read: <T>(work: () => T) => T;
@@ -57,6 +57,12 @@ export function createInventoryQueries(deps: {
   }
 
   return {
+    listStockBalances(input: ListStockBalancesRequest): LocationStock[] {
+      return deps.read(() => {
+        parse(listStockBalancesSchema, input);
+        return deps.balances.listBalances().map(mapBalance);
+      });
+    },
     getStockBalance(input: StockBalanceRequest): StockBalanceResult {
       return deps.read(() => readBalance(input));
     },
@@ -94,7 +100,7 @@ export function createInventoryQueries(deps: {
     },
     getInventoryHistory(input: InventoryHistoryRequest): InventoryHistoryResult {
       return deps.read(() => {
-        const { itemId, locationId, beforeMovementId, limit } = parse(inventoryHistorySchema, input);
+        const { itemId, locationId, beforeMovementId, limit, includeDocument } = parse(inventoryHistorySchema, input);
         requireItem(itemId);
         if (locationId !== undefined) deps.warehouses.resolveLocation(locationId);
         const page = deps.ledger.listMovements({
@@ -102,10 +108,12 @@ export function createInventoryQueries(deps: {
           locationId,
           beforeMovementId: beforeMovementId === undefined ? undefined : BigInt(beforeMovementId),
           limit: limit + 1,
+          ...(includeDocument ? { includeDocument } : {}),
         });
         const movements = page.slice(0, limit).map(row => ({
           itemId: row.itemId, locationId: row.locationId, movementId: row.movementId.toString(),
           documentId: row.documentId, delta: formatScaledQuantity(row.delta),
+          ...(includeDocument ? { documentType: row.documentType ?? null, posted: row.posted ?? null } : {}),
         }));
         return { movements, nextBeforeMovementId: page.length > limit ? movements[limit - 1].movementId : null };
       });
