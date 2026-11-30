@@ -158,19 +158,23 @@ export function Dialog(props: {
   close.current = props.onClose;
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null;
-    const element = form.current!;
-    const controls = () => Array.from(element.querySelectorAll<HTMLElement>('input:not(:disabled),select:not(:disabled),textarea:not(:disabled),button:not(:disabled),a[href],[tabindex="0"]')).filter(node => !node.hidden && node.getClientRects().length > 0);
+    const element = form.current;
+    if (!element) return;
+    const controls = () => Array.from(element.querySelectorAll<HTMLElement>("input,select,textarea,button,a[href],[tabindex]"))
+      .filter(node => node.tabIndex >= 0 && !node.matches(":disabled") && !node.closest("[inert]")
+        && node.getClientRects().length > 0 && getComputedStyle(node).visibility === "visible");
     (controls()[0] ?? element).focus();
     const keydown = (event: KeyboardEvent) => {
       if (event.key === "Escape") { event.preventDefault(); close.current?.(); }
       if (event.key !== "Tab") return;
       const nodes = controls(), first = nodes[0], last = nodes[nodes.length - 1];
       if (!first) { event.preventDefault(); element.focus(); }
-      else if (event.shiftKey && (document.activeElement === first || document.activeElement === element)) { event.preventDefault(); last.focus(); }
+      else if (!nodes.some(node => node === document.activeElement)) { event.preventDefault(); (event.shiftKey ? last : first).focus(); }
+      else if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
       else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
     };
-    element.addEventListener("keydown", keydown);
-    return () => { element.removeEventListener("keydown",keydown); if (previous?.isConnected) previous.focus(); };
+    document.addEventListener("keydown", keydown);
+    return () => { document.removeEventListener("keydown", keydown); if (previous?.isConnected) previous.focus(); };
   }, []);
   return (
     <div

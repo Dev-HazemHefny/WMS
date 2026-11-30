@@ -35,7 +35,7 @@ function setup() {
   const queries = createInventoryQueries({
     catalog: { findStockItem },
     warehouses: { resolveLocation },
-    balances: { findByIdentity, findByStockItem, findByWarehouse },
+    balances: { listBalances: () => [], findByIdentity, findByStockItem, findByWarehouse },
     ledger: { listMovements, verifyBalance },
     read: work => work(),
   });

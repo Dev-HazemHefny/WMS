@@ -18,7 +18,7 @@ let identity:ReturnType<typeof createSqliteIdentity>;
 let services:ReturnType<typeof createSqliteWarehouses>;
 let gateway:ReturnType<typeof createInventoryWarehouseGateway>;
 let execute:ReturnType<typeof createInventory>;
-const tables=["branches","warehouses","locations","documents","document_items","movements","balances","count_locks","count_expected","reviewed_counts","receipts","audit"];
+const tables=["branches","warehouses","locations","documents","document_lines","count_sessions","count_lines","movements","balances","count_locks","count_expected","reviewed_counts","receipts","audit"];
 function open() {
   db=initializeDatabase(root);
   identity=createSqliteIdentity(db);
@@ -165,7 +165,7 @@ it("validates an empty count on review and posting, preserving state and lock on
   cmd({op:"review",document:count,version:1});
   db.prepare("UPDATE locations SET status='inactive' WHERE id=?").run(source);
   rejected(()=>post(count,2),"LOCATION_INACTIVE");
-  expect(db.prepare("SELECT state,version FROM documents WHERE id=?").get(count)).toEqual({state:"review",version:2});
+  expect(db.prepare("SELECT state,version FROM count_sessions WHERE id=?").get(count)).toEqual({state:"review",version:2});
   expect(db.prepare("SELECT location FROM count_locks WHERE document=?").pluck().get(count)).toBe(source);
   cmd({op:"cancel",document:count,version:2});
   expect(db.prepare("SELECT 1 FROM count_locks").get()).toBeUndefined();
@@ -216,6 +216,60 @@ it("requires reactivation for reversal, retains original movements, and retries 
   services.setLocationStatus(source,"inactive",2);
   const before=state();expect(reverse()).toEqual(reversal);expect(state()).toEqual(before);
   rejected(()=>draft("receipt"),"LOCATION_INACTIVE");
+});
+
+it("checks final net balances for a multi-line transfer and rolls back an overflowing receipt", () => {
+  receive(source, "9223372036854775.807");
+  const transfer = cmd({
+    op: "draft", kind: "transfer", lines: [
+      { item, location: destination, destination: source, quantity: "0.001" },
+      { item, location: source, destination, quantity: "0.001" },
+    ],
+  }).id!;
+  post(transfer);
+  const balances = cmd({ op: "balances" }).rows;
+  expect(balances).toEqual(expect.arrayContaining([
+    { item, location: source, thousandths: "9223372036854775807" },
+    { item, location: destination, thousandths: "0" },
+  ]));
+  const excess = draft("receipt", source, "0.001");
+  rejected(() => post(excess), "QUANTITY_OVERFLOW");
+});
+
+it("reverses a packaged receipt using its stored conversion after the factor changes", () => {
+  const catalog = createSqliteCatalog(db, { save: () => "", read: () => null, remove: () => {} });
+  const unit = catalog.createUnit({ name: "Pack", symbol: "pk", dimension: "count" });
+  const packaging = catalog.addPackaging({
+    ownerType: "product", ownerId: item.slice(2), unitId: unit.id, conversionFactor: "2.5",
+  });
+  const original = cmd({
+    op: "draft", kind: "receipt", lines: [{ item, location: source, quantity: "0.5", packaging: packaging.id }],
+  }).id!;
+  post(original);
+  catalog.updatePackaging({ id: packaging.id, unitId: unit.id, conversionFactor: "4" });
+  const reversal = cmd({ op: "reverse", document: original, command: "historical-packaging" }).id!;
+  const movement = db.prepare<[string], { delta: bigint; snapshot: string }>(
+    "SELECT delta,snapshot FROM movements WHERE document=?",
+  ).safeIntegers();
+  const originalMovement = movement.get(original);
+  expect(originalMovement).toMatchObject({ delta: 1250n });
+  expect(movement.get(reversal)).toEqual({ ...originalMovement, delta: -1250n });
+  expect(cmd({ op: "balances" }).rows).toEqual([{ item, location: source, thousandths: "0" }]);
+  expect(db.prepare("SELECT state FROM documents WHERE id=?").pluck().get(original)).toBe("reversed");
+  expect(cmd({ op: "documents" }).rows).toContainEqual(expect.objectContaining({ id: original, state: "posted" }));
+});
+
+it("checks count authorization before returning a previously committed count result", () => {
+  const count = cmd({ op: "count", location: source }).id!;
+  cmd({ op: "review", document: count, version: 1 });
+  post(count, 2);
+  const authorize = jest.fn((actor: string, action: string) => {
+    if (action === "count") throw Object.assign(new Error("Forbidden"), { code: "FORBIDDEN" });
+    identity.authorize(actor, action);
+  });
+  execute = createInventory(db, authorize, createStockCatalog(db), gateway, jest.fn());
+  rejected(() => post(count, 2), "FORBIDDEN");
+  expect(authorize.mock.calls.map(([, action]) => action)).toEqual(["post", "count"]);
 });
 
 it("keeps legacy management authorized, lifecycle-validated and audited exactly once",async()=>{

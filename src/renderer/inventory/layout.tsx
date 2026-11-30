@@ -38,8 +38,8 @@ export function InventoryLayout() {
 }
 
 export function InventoryOperationsRoute() {
-  const { can } = useSession();
-  return can("read") ? <InventoryPage /> : <InventoryAccessNotice />;
+  const { can, capabilities } = useSession();
+  return can("read") ? <InventoryPage key={capabilities.permissions.join("|")} /> : <InventoryAccessNotice />;
 }
 
 function InventoryAccessNotice({ expired = false }: { expired?: boolean }) {

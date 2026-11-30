@@ -3,6 +3,7 @@ import { contextBridge, ipcRenderer } from "electron";
 import { IPC_CHANNELS } from "@shared/ipc/channels";
 import type { WarehouseApi } from "@shared/ipc/contracts";
 import { ClientError } from "@shared/ipc/client-error";
+import { operationSchemas } from "@shared/inventory/operation-schemas";
 
 jest.mock("electron", () => ({
   contextBridge: { exposeInMainWorld: jest.fn() },
@@ -75,6 +76,7 @@ it("keeps legacy Catalog and Inventory channels intact", async () => {
 
 const balanceRequest = { itemId: "p:fixture", locationId: "bin" };
 const inventoryCases: [keyof typeof IPC_CHANNELS.inventory, object, () => Promise<unknown>][] = [
+  ["listStockBalances", {}, () => api.inventory.listStockBalances({})],
   ["getStockBalance", balanceRequest, () => api.inventory.getStockBalance(balanceRequest)],
   ["getStockItemStock", { itemId: "p:fixture" }, () => api.inventory.getStockItemStock({ itemId: "p:fixture" })],
   ["getWarehouseStock", { warehouseId: "wh" }, () => api.inventory.getWarehouseStock({ warehouseId: "wh" })],
@@ -83,7 +85,7 @@ const inventoryCases: [keyof typeof IPC_CHANNELS.inventory, object, () => Promis
   ["verifyBalanceConsistency", balanceRequest, () => api.inventory.verifyBalanceConsistency(balanceRequest)],
 ];
 
-it("exposes only the six named Inventory queries and the legacy command bridge", () => {
+it("exposes the named Inventory queries and the legacy command bridge", () => {
   expect(Object.keys(api.inventory).sort()).toEqual([
     "execute", ...Object.keys(IPC_CHANNELS.inventory),
   ].sort());
@@ -95,6 +97,18 @@ it.each(inventoryCases)("forwards %s to its fixed channel and unwraps the result
   await expect(query()).resolves.toEqual(data);
   expect(jest.mocked(ipcRenderer.invoke).mock.calls).toEqual([[IPC_CHANNELS.inventory[method], input]]);
 });
+
+it.each(Object.keys(operationSchemas) as (keyof typeof operationSchemas)[])(
+  "forwards named stock operation %s through its allowlisted channel",
+  async method => {
+    const input = { fixture: "9223372036854775.807" };
+    const data = { id: "fixture", quantity: "9223372036854775.807" };
+    const operation = api.inventory[method] as (input: unknown) => Promise<unknown>;
+    jest.mocked(ipcRenderer.invoke).mockResolvedValueOnce({ ok: true, data });
+    await expect(operation(input)).resolves.toEqual(data);
+    expect(jest.mocked(ipcRenderer.invoke).mock.calls).toEqual([[IPC_CHANNELS.inventory[method], input]]);
+  },
+);
 
 it("preserves Inventory error codes through ClientError", async () => {
   const error = { code: "AUTH_REQUIRED", message: "تسجيل الدخول مطلوب" };

@@ -1,10 +1,10 @@
-import { useEffect, useState } from "react";
+import { useKeyedRequest } from "../shared/hooks/use-keyed-request";
+import { useState } from "react";
 import type { FormEvent } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import type {
   Brand,
   Category,
-  Page,
   Product,
   ProductDetails,
   ProductListItem,
@@ -70,10 +70,6 @@ function ProductFiltersBar(props: {
 }
 
 export function ProductsPage() {
-  const [page, setPage] = useState<Page<ProductListItem> | null>(null);
-  const [categories, setCategories] = useState<Category[]>([]);
-  const [brands, setBrands] = useState<Brand[]>([]);
-  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
   const [filters, setFilters] = useState<ProductFilters>({
@@ -81,29 +77,27 @@ export function ProductsPage() {
   });
   const [currentPage, setCurrentPage] = useState(1);
 
-  const load = async () => {
-    setLoading(true);
-    try {
-      const [products, categoryList, brandList] = await Promise.all([
-        window.warehouse.catalog.products.list({
-          page: currentPage, pageSize: 20,
-          search: filters.search || null,
-          status: filters.status === "all" ? null : filters.status,
-          categoryId: filters.categoryId || null,
-          brandId: filters.brandId || null,
-          productType: filters.productType === "all" ? null : filters.productType
-        }),
-        window.warehouse.catalog.categories.lookup(),
-        window.warehouse.catalog.brands.lookup()
-      ]);
-      setPage(products);
-      setCategories(categoryList);
-      setBrands(brandList);
-      setError(null);
-    } catch (caught) { setError(errorMessage(caught)); }
-    finally { setLoading(false); }
-  };
-  useEffect(() => { void load(); }, [currentPage, filters]);
+  const list = useKeyedRequest(JSON.stringify([currentPage, filters]), async () => {
+    const [products, categoryList, brandList] = await Promise.all([
+      window.warehouse.catalog.products.list({
+        page: currentPage, pageSize: 20,
+        search: filters.search || null,
+        status: filters.status === "all" ? null : filters.status,
+        categoryId: filters.categoryId || null,
+        brandId: filters.brandId || null,
+        productType: filters.productType === "all" ? null : filters.productType
+      }),
+      window.warehouse.catalog.categories.lookup(),
+      window.warehouse.catalog.brands.lookup()
+    ]);
+    return { page: products, categories: categoryList, brands: brandList };
+  });
+  const loading = list.state.status === "loading";
+  const page = list.state.status === "success" ? list.state.data.page : null;
+  const pageForNavigation = page ?? (currentPage > 1 ? list.lastData?.page : undefined);
+  const categories = list.lastData?.categories ?? [];
+  const brands = list.lastData?.brands ?? [];
+  const listError = list.state.status === "error" ? errorMessage(list.state.error) : null;
 
   const changeFilters = (next: ProductFilters) => {
     setFilters(next);
@@ -114,7 +108,8 @@ export function ProductsPage() {
       if (item.status === "active") await window.warehouse.catalog.products.deactivate({ id: item.id });
       else await window.warehouse.catalog.products.activate({ id: item.id });
       setSuccess("تم تحديث حالة الصنف.");
-      await load();
+      setError(null);
+      list.retry();
     } catch (caught) { setError(errorMessage(caught)); }
   };
   const remove = async (item: ProductListItem) => {
@@ -122,7 +117,8 @@ export function ProductsPage() {
     try {
       await window.warehouse.catalog.products.delete({ id: item.id });
       setSuccess("تم حذف الصنف.");
-      await load();
+      setError(null);
+      list.retry();
     } catch (caught) { setError(errorMessage(caught)); }
   };
 
@@ -130,7 +126,7 @@ export function ProductsPage() {
     <section>
       <PageTitle title="الأصناف" description="إدارة بيانات الأصناف والمتغيرات الأساسية."
         action={<Link className="button button-primary" to="/products/new">إضافة صنف</Link>} />
-      {error && <Notice kind="error">{error}</Notice>}{success && <Notice kind="success">{success}</Notice>}
+      {(error || listError) && <Notice kind="error">{error || listError}</Notice>}{success && <Notice kind="success">{success}</Notice>}
       <ProductFiltersBar filters={filters} categories={categories} brands={brands} onChange={changeFilters} />
       <DataTable
         loading={loading}
@@ -160,7 +156,7 @@ export function ProductsPage() {
           }
         ]}
       />
-      {page && <ListPagination page={page} currentPage={currentPage} onPage={setCurrentPage} />}
+      {pageForNavigation && <ListPagination page={pageForNavigation} currentPage={currentPage} onPage={setCurrentPage} />}
     </section>
   );
 }
@@ -336,40 +332,23 @@ function ProductEditor(props: { product?: ProductDetails; categories: Category[]
 
 export function ProductFormPage() {
   const { id } = useParams();
-  const [product, setProduct] = useState<ProductDetails | undefined>();
-  const [references, setReferences] = useState<{ categories: Category[]; units: Unit[]; brands: Brand[] } | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  useEffect(() => {
-    let active = true;
-    setLoading(true);
-    setError(null);
-    const load = async () => {
-      try {
-        const [categories, units, brands, details] = await Promise.all([
-          window.warehouse.catalog.categories.lookup(),
-          window.warehouse.catalog.units.lookup(),
-          window.warehouse.catalog.brands.lookup(),
-          id ? window.warehouse.catalog.products.get({ id }) : Promise.resolve(undefined)
-        ]);
-        if (active) {
-          setReferences({ categories, units, brands });
-          setProduct(details);
-        }
-      } catch (caught) { if (active) setError(errorMessage(caught)); }
-      finally { if (active) setLoading(false); }
-    };
-    void load();
-    return () => { active = false; };
-  }, [id]);
-
-  if (loading) return <LoadingState />;
-  if (!references) return <Notice kind="error">{error ?? "تعذر تحميل بيانات النموذج."}</Notice>;
-  if (id && !product) return <Notice kind="error">{error ?? "الصنف غير موجود."}</Notice>;
+  const { state } = useKeyedRequest(JSON.stringify([id]), async () => {
+    const [categories, units, brands, product] = await Promise.all([
+      window.warehouse.catalog.categories.lookup(),
+      window.warehouse.catalog.units.lookup(),
+      window.warehouse.catalog.brands.lookup(),
+      id ? window.warehouse.catalog.products.get({ id }) : Promise.resolve(undefined)
+    ]);
+    return { categories, units, brands, product };
+  });
+  if (state.status === "error") return <Notice kind="error">{errorMessage(state.error)}</Notice>;
+  if (state.status !== "success") return <LoadingState />;
+  const { product, categories, units, brands } = state.data;
+  if (id && !product) return <Notice kind="error">الصنف غير موجود.</Notice>;
   return <section>
     <PageTitle title={product ? "تعديل الصنف" : "إضافة صنف جديد"} description="أدخل البيانات الأساسية ثم احفظها في قاعدة البيانات المحلية." />
     <ProductEditor key={product?.product.id ?? "new-product"} product={product}
-      categories={references.categories} units={references.units} brands={references.brands} />
+      categories={categories} units={units} brands={brands} />
   </section>;
 }
 
@@ -379,26 +358,15 @@ function DetailRow(props: { label: string; value: string }) {
 
 export function ProductDetailsPage() {
   const { id = "" } = useParams();
-  const [details, setDetails] = useState<ProductDetails | null>(null);
-  const [image, setImage] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  useEffect(() => {
-    let active = true;
-    const load = async () => {
-      try {
-        const result = await window.warehouse.catalog.products.get({ id });
-        const imageData = result.product.imagePath ? await window.warehouse.catalog.media.read({ relativePath: result.product.imagePath }) : null;
-        if (active) { setDetails(result); setImage(imageData); }
-      } catch (caught) { if (active) setError(errorMessage(caught)); }
-      finally { if (active) setLoading(false); }
-    };
-    void load();
-    return () => { active = false; };
-  }, [id]);
-
-  if (loading) return <LoadingState />;
-  if (error || !details) return <Notice kind="error">{error ?? "الصنف غير موجود."}</Notice>;
+  const { state } = useKeyedRequest(id, async signal => {
+    const details = await window.warehouse.catalog.products.get({ id });
+    signal.throwIfAborted();
+    const image = details.product.imagePath ? await window.warehouse.catalog.media.read({ relativePath: details.product.imagePath }) : null;
+    return { details, image };
+  });
+  if (state.status === "error") return <Notice kind="error">{errorMessage(state.error)}</Notice>;
+  if (state.status !== "success") return <LoadingState />;
+  const { details, image } = state.data;
   const product: Product = details.product;
   return <section>
     <PageTitle title={product.name} description={`كود الصنف: ${product.sku}`}

@@ -1,4 +1,5 @@
 import type { StockCommand, StockResult } from "./stock";
+import type { StockOperationsApi } from "../inventory/operations";
 import type { WarehouseManagementApi } from "../warehouses/types";
 import type { SessionCapabilities } from "../identity/types";
 import type {
@@ -6,6 +7,8 @@ import type {
   BalanceConsistencyResult,
   InventoryHistoryRequest,
   InventoryHistoryResult,
+  ListStockBalancesRequest,
+  LocationStock,
   StockBalanceRequest,
   StockBalanceResult,
   StockItemRequest,
@@ -38,6 +41,7 @@ export interface AppInfo {
 }
 
 export interface InventoryQueryApi {
+  listStockBalances(input: ListStockBalancesRequest): Promise<LocationStock[]>;
   getStockBalance(input: StockBalanceRequest): Promise<StockBalanceResult>;
   getStockItemStock(input: StockItemRequest): Promise<StockItemStockResult>;
   getWarehouseStock(input: WarehouseStockRequest): Promise<WarehouseStockResult>;
@@ -50,7 +54,7 @@ export interface WarehouseApi {
   warehouses: WarehouseManagementApi;
   identity:{ getCapabilities():Promise<SessionCapabilities>; add(input:{name:string;password:string;roles:("admin"|"clerk"|"supervisor")[]}):Promise<void>; setupRequired():Promise<boolean>; login(input:{name:string;password:string;setup:boolean}):Promise<void>; logout():Promise<void> };
   recovery:{backup():Promise<string|null>;restore():Promise<string|null>};
-  inventory: InventoryQueryApi & { execute(command: StockCommand): Promise<StockResult> };
+  inventory: InventoryQueryApi & StockOperationsApi & { execute(command: StockCommand): Promise<StockResult> };
   system: {
     getAppInfo(): Promise<AppInfo>;
   };

@@ -23,7 +23,7 @@ const C=IPC_CHANNELS.warehouses;
 const frame={url:"file:///phase3-acceptance/index.html"};
 const event={sender:{id:84,mainFrame:frame},senderFrame:frame} as unknown as IpcMainInvokeEvent;
 const png="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j2XkAAAAASUVORK5CYII=";
-const inventoryTables=["stock_items","documents","document_items","movements","balances","count_locks","count_expected","reviewed_counts","receipts"];
+const inventoryTables=["stock_items","documents","document_lines","count_sessions","count_lines","movements","balances","count_locks","count_expected","reviewed_counts","receipts"];
 const businessTables=["branches","warehouses","locations",...inventoryTables,"audit"];
 let root:string,db:Database.Database,identity:ReturnType<typeof createSqliteIdentity>;
 let handlers:Map<string,(event:IpcMainInvokeEvent,input:unknown)=>unknown>;
@@ -136,7 +136,7 @@ it("E: preserves stock/history on a stocked reparent and returns identical commi
 it("F: switches roles and invalidates sessions at the real IPC composition boundary with zero unauthorized effects",async()=>{
   await ok("identity:add",{name:"restricted",password:"test-password-456",roles:["clerk","supervisor"]});
   await ok("identity:login",{name:"restricted",password:"test-password-456",setup:false});
-  expect(await ok(IPC_CHANNELS.identity.capabilities)).toEqual({authenticated:true,permissions:["read"]});
+  expect(await ok(IPC_CHANNELS.identity.capabilities)).toEqual({authenticated:true,permissions:["count","draft","post","read","reverse"]});
   await rejected(C.branches.create,{code:"DENIED",name:"مرفوض"},"FORBIDDEN");
   await rejected(C.locations.reparent,{id:bin.id,parentId:null,expectedVersion:1},"FORBIDDEN");
   await rejected(C.locations.create,{warehouseId:warehouse.id,code:"CLAIM",name:"مرفوض",locationType:"bin",actor:"admin"},"VALIDATION_ERROR");

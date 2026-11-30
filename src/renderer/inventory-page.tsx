@@ -1,379 +1,231 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
-import type { StockCommand, StockLine, StockResult } from "../shared/ipc/stock";
-import type { ResolvedLocationDto } from "../shared/warehouses/types";
-import { EXACT_COUNT_NOTICE, warehouseError } from "./warehouses/model";
-import { eligibleLocations, historicalLocationLabel, indexInventoryLocations, inventoryLocationLabel } from "./warehouses/inventory-locations";
-type Row = NonNullable<StockResult["rows"]>[number];
-export function InventoryPage() {
-  const api = window.warehouse.inventory;
-  const [items, setItems] = useState<Row[]>([]),
-    [places, setPlaces] = useState<ResolvedLocationDto[]>([]),
-    [docs, setDocs] = useState<Row[]>([]),
-    [result, setResult] = useState<Row[]>([]);
-  const [message, setMessage] = useState(""),
-    [busy, setBusy] = useState(false);
-  const [historical, setHistorical] = useState<ReadonlyMap<string, string | null>>(() => new Map());
-  const [kind, setKind] = useState<"receipt" | "issue" | "transfer" | "count">(
-      "receipt",
-    ),
-    [lines, setLines] = useState<StockLine[]>([]),
-    [editing, setEditing] = useState<Row | null>(null);
-  const [item, setItem] = useState(""),
-    [location, setLocation] = useState(""),
-    [dest, setDest] = useState(""),
-    [qty, setQty] = useState("1");
-  const refreshVersion = useRef(0);
-  const itemLabels = useMemo(() => {
-    const labels = new Map<Row["id"], Row["sku"]>();
-    for (const row of items) {
-      if (!labels.has(row.id)) labels.set(row.id, row.sku);
-    }
-    return labels;
-  }, [items]);
-  const indexedPlaces = useMemo(() => indexInventoryLocations(places), [places]);
-  const eligibleLabels = indexedPlaces.labels;
+import type { CountSessionSummary, DocumentSummary } from "../shared/inventory/operations";
+import type { StockResult } from "../shared/ipc/stock";
+import { useSession } from "./session-context";
+import { Dialog, PageTitle } from "./ui";
+import { loadStockItemDirectory } from "./inventory/directory";
+import { useInventoryRequest } from "./inventory/request";
+import { loadOperationDetail, OperationHistory, useOperationHistory } from "./inventory/operation-history";
+import { isVersionConflict, OperationEditor, useOperationEditor } from "./inventory/operation-editor";
+import { useOperationLocationLabels } from "./inventory/operation-location-labels";
+import { useKeyedRequest, useRequestError } from "./shared/hooks/use-keyed-request";
+import {
+  baseQuantity, CountQuantities, documentTypes,
+} from "./inventory/operation-details";
+import { failureCode, warehouseError } from "./warehouses/model";
+import { eligibleLocations, indexInventoryLocations, inventoryLocationLabel } from "./warehouses/inventory-locations";
 
-  async function refresh() {
-    const version = ++refreshVersion.current;
-    const [i, p, d] = await Promise.all([
-      api.execute({ op: "items" }),
-      window.warehouse.warehouses.locations.stockable(),
-      api.execute({ op: "documents" }),
+type Row = NonNullable<StockResult["rows"]>[number];
+type Action = "post" | "cancel" | "reverse";
+type Confirmation = { action: Action; target: "document" | "count"; id: string; version: number };
+const confirmationLabels = { post: "تأكيد الاعتماد", cancel: "تأكيد الإلغاء", reverse: "تأكيد العكس" };
+export function InventoryPage() {
+  const { can, refreshCapabilities } = useSession();
+  const api = window.warehouse.inventory;
+  const catalog = window.warehouse.catalog;
+  const history = useOperationHistory(revalidateAccess);
+  const { detail, view, setParams } = history;
+  const directoryRequest = useKeyedRequest("operation-directory", async signal => {
+    const [directory, stockable] = await Promise.all([
+      loadStockItemDirectory(catalog, signal), window.warehouse.warehouses.locations.stockable(),
     ]);
-    if (version !== refreshVersion.current) return;
-    setItems(i.rows ?? []);
-    setPlaces(eligibleLocations(p));
-    setHistorical(new Map());
-    setDocs(d.rows ?? []);
-  }
-  useEffect(() => {
-    const pending = refresh();
-    const version = refreshVersion.current;
-    pending.catch(error => {
-      if (version === refreshVersion.current) setMessage(warehouseError(error));
-    });
-    return () => { refreshVersion.current++; };
-  }, []);
-  useEffect(() => {
-    let active = true;
-    const ids = [...new Set([
-      location,
-      dest,
-      ...lines.flatMap(line => [line.location, line.destination ?? ""]),
+    return { directory, places: eligibleLocations(stockable) };
+  });
+  useRequestError(directoryRequest.state, revalidateAccess);
+  const directory = directoryRequest.lastData?.directory;
+  const [result, setResult] = useState<Row[]>([]);
+  const [message, setMessage] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [conflict, setConflict] = useState(false);
+  const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
+  const pending = useRef(false);
+  const confirmationRequest = useInventoryRequest(confirmation ? JSON.stringify(confirmation) : null,
+    () => confirmation ? loadOperationDetail(confirmation.target, confirmation.id) : Promise.resolve(null));
+  const indexedPlaces = useMemo(() => indexInventoryLocations(directoryRequest.lastData?.places ?? []), [directoryRequest.lastData]);
+  const eligibleLabels = indexedPlaces.labels;
+  const itemLabel = useCallback((id: string) => directory?.items.get(id)?.sku ?? id, [directory]);
+  const editor = useOperationEditor({ directory, eligibleLabels, itemLabel, setMessage,
+    showCount: id => history.showAfterMutation("count", id), refreshHistory: history.refresh });
+  const { item, location, dest, lines, countEditing, countSaveProgress, countNeedsReload, editing, edit, unitLabel,
+    unitRequest, canEdit, canCount } = editor;
+  const locationIds = useMemo(() => {
+    const detailLocations = detail?.kind === "count" ? [detail.detail.location]
+      : detail?.detail.lines.flatMap(line => [line.location, line.destination]) ?? [];
+    return [
+      location, dest, ...detailLocations,
+      ...lines.flatMap(line => [line.location, line.destination]),
       ...result.flatMap(row => [String(row.location ?? ""), String(row.destination ?? "")]),
-    ])].filter(id => id && !eligibleLabels.has(id) && !historical.has(id));
-    if (ids.length) {
-      void Promise.allSettled(ids.map(id => window.warehouse.warehouses.locations.get({ id }))).then(values => {
-        if (!active) return;
-        const resolved = new Map(historical);
-        values.forEach((value, index) => {
-          resolved.set(ids[index], value.status === "fulfilled" ? historicalLocationLabel(value.value) : null);
-          if (value.status === "rejected") setMessage(warehouseError(value.reason));
-        });
-        setHistorical(resolved);
-      });
-    }
-    return () => { active = false; };
-  }, [location, dest, lines, result, eligibleLabels, historical]);
+    ];
+  }, [location, dest, detail, lines, result]);
+  const historical = useOperationLocationLabels(locationIds, eligibleLabels, directoryRequest.state.status !== "loading");
+  const placeLabel = useCallback((id: string) => inventoryLocationLabel(id, eligibleLabels, historical), [eligibleLabels, historical]);
+  const canPost = can("post");
+
+  function revalidateAccess(error: unknown) {
+    if (["FORBIDDEN", "AUTH_REQUIRED"].includes(failureCode(error))) void refreshCapabilities().catch(() => {});
+  }
+
+  function refreshDirectory() {
+    directoryRequest.retry();
+    unitRequest.retry();
+    history.refresh();
+  }
   async function perform(fn: () => Promise<void>) {
+    if (pending.current) return;
+    pending.current = true;
     setBusy(true);
     setMessage("");
+    setConflict(false);
     try {
       await fn();
-      await refresh();
-    } catch (e) {
-      setMessage(warehouseError(e));
+    } catch (error) {
+      const code = failureCode(error);
+      setMessage(warehouseError(error));
+      setConflict(isVersionConflict(error));
+      if (["FORBIDDEN", "AUTH_REQUIRED"].includes(code)) void refreshCapabilities().catch(() => {});
     } finally {
+      pending.current = false;
       setBusy(false);
     }
   }
-  function command(cmd: StockCommand) {
-    void perform(async () => {
-      const r = await api.execute(cmd);
-      if (r.rows) setResult(r.rows);
-      setMessage(cmd.op==="reconcile" && !r.rows?.length?"تطابق الأرصدة سجل الحركات":r.id ?? "اكتملت العملية");
-    });
+
+  async function executeConfirmation(current: Confirmation) {
+    setConfirmation(null);
+    const { id, action, target, version } = current;
+    // The stable key also matches older renderer retries and survives a restart.
+    const command = action === "reverse" ? "reverse:" + id : "post:" + id + ":" + version;
+    if (action === "reverse") {
+      await api.reverseDocument({ document: id, command });
+      history.showAfterMutation("document", id);
+    } else if (target === "count") {
+      if (action === "post") {
+        const result = await api.postCountSession({ session: id, version, command });
+        history.showAfterMutation("count", result.countSessionId);
+      } else await api.cancelCountSession({ session: id, version });
+    } else if (action === "post") await api.postDocument({ document: id, version, command });
+    else await api.cancelDraft({ document: id, version });
+    setMessage("اكتملت العملية");
+    history.refresh(action === "reverse" || (target === "count" && action === "post") ? undefined : target);
   }
-  function display(key:string,value:Row[string]){
-    if(value==null)return "—";
-    if(["thousandths","expected","counted","ledger","qty"].includes(key)){
-      const raw=BigInt(String(value)),absolute=raw<0n?-raw:raw,decimal=(absolute%1000n).toString().padStart(3,"0").replace(/0+$/,"");
-      return (raw<0n?"−":"")+(absolute/1000n).toString()+(decimal?"."+decimal:"");
-    }
-    if(key==="item")return String(itemLabels.get(value)??value);
-    if(key==="location"||key==="destination")return placeLabel(String(value));
-    return String(value);
+
+  function confirm(action: Action, target: "document" | "count", row: { id: string; version: number }) {
+    if (!pending.current) setConfirmation({ action, target, id: row.id, version: row.version });
   }
-  const labels:Record<string,string>={item:"الصنف",location:"الموقع",destination:"الوجهة",thousandths:"الكمية",expected:"المتوقع",counted:"الفعلي",qty:"الرصيد",ledger:"السجل",quantity:"الكمية المدخلة",document:"المستند",id:"المعرف",name:"الاسم",kind:"النوع",snapshot:"تفاصيل الحركة"};
-  const itemChoices = useMemo(() => [
-    <option key="" value="">
-      اختر
-    </option>,
-    ...items.map((r) => (
-      <option key={String(r.id)} value={String(r.id)}>
-        {String(r.sku)}
-        {r.warehouse ? " · " + r.warehouse : ""}
-      </option>
-    )),
-  ], [items]);
-  const locationOptions = useMemo(() => [
-    <option key="" value="">اختر موقعًا قابلًا للتخزين</option>,
-    ...indexedPlaces.options.map(({ id, label }) => <option key={id} value={id}>{label}</option>),
-  ], [indexedPlaces]);
-  const placeLabel = (id: string) => inventoryLocationLabel(id, eligibleLabels, historical);
-  const unavailableOption = (id: string) => id && !eligibleLabels.has(id)
-    ? <option value={id} disabled>{placeLabel(id)}</option>
-    : null;
-  const sourceEligible = eligibleLabels.has(location), destinationEligible = eligibleLabels.has(dest);
-  return (
-    <section dir="rtl" className="inventory-page">
-      <div className="page-title"><div><h2>عمليات المخزون</h2><p>الاستلام والصرف والتحويل والجرد، في مساحة عمل واحدة.</p></div></div>
-      {message && <p className="notice inventory-feedback" role="status">{message}</p>}
-      <fieldset disabled={busy}>
-        <div className="warehouse-toolbar"><Link className="button button-secondary" to="/branches">إدارة الفروع</Link><Link className="button button-secondary" to="/warehouses">إدارة المخازن ومواقع التخزين</Link><button onClick={()=>void perform(async()=>{})}>تحديث المواقع والمستندات</button></div>
-        <div className="inventory-entry">
-        <label>
-          العملية
-          <select
-            disabled={!!editing}
-            value={kind}
-            onChange={(e) => {
-              setKind(e.target.value as typeof kind);
-              setLines([]);
-            }}
-          >
-            <option value="receipt">استلام</option>
-            <option value="issue">صرف</option>
-            <option value="transfer">تحويل</option>
-            <option value="count">جرد</option>
-          </select>
-        </label>
-        <label>
-          {kind==="transfer"?"الموقع المصدر":"الموقع"}
-          <select
-            value={location}
-            disabled={!!editing&&kind==="count"}
-            onChange={(e) => setLocation(e.target.value)}
-          >
-            {locationOptions}
-            {unavailableOption(location)}
-          </select>
-        </label>
-        {kind === "transfer" && (
-          <label>
-            الموقع الوجهة
-            <select value={dest} onChange={(e) => setDest(e.target.value)}>
-              {locationOptions}
-              {unavailableOption(dest)}
-            </select>
-          </label>
-        )}
-        <label>
-          الصنف
-          <select value={item} onChange={(e) => setItem(e.target.value)}>
-            {itemChoices}
-          </select>
-        </label>
-        <label>
-          الكمية بالوحدة الأساسية
-          <input value={qty} onChange={(e) => setQty(e.target.value)} />
-        </label>
-        <button
-          disabled={!item || !sourceEligible || (kind==="transfer"&&(!destinationEligible||location===dest)) || (kind==="count" && !editing)}
-          onClick={() =>
-            setLines([
-              ...lines,
-              {
-                item,
-                location,
-                quantity: qty,
-                ...(kind === "transfer" ? { destination: dest } : {}),
-              },
-            ])
-          }
-        >
-          إضافة سطر
-        </button>
-        </div>
-        {kind==="count"&&<p className="notice inventory-feedback">{EXACT_COUNT_NOTICE}</p>}
-        {location&&!sourceEligible&&<p className="notice notice-error">{placeLabel(location)}. أعد تفعيل الموقع من إدارة المخازن أو راجع المسودة. لم يُستبدل الموقع تلقائيًا.</p>}
-        <ul className="inventory-lines">
-          {lines.map((l, i) => (
-            <li key={i}>
-              <span>{itemLabels.get(l.item) ?? l.item} · {l.quantity}<small className="warehouse-secondary">{placeLabel(l.location)}{l.destination&&` ← ${placeLabel(l.destination)}`}</small></span>
-              <button onClick={() => setLines(lines.filter((_, j) => j !== i))}>
-                حذف
-              </button>
-            </li>
-          ))}
-        </ul>
-        <button
-          disabled={!editing&&(kind==="count"?!sourceEligible:!lines.length)}
-          onClick={() =>
-            void perform(async () => {
-              const r = await api.execute(
-                editing
-                  ? {
-                      op: "edit",
-                      document: String(editing.id),
-                      version: Number(editing.version),
-                      lines,
-                    }
-                  : kind === "count"
-                    ? { op: "count", location }
-                    : { op: "draft", kind, lines },
-              );
-              setLines([]);
-              setEditing(null);
-              setMessage(String(r.id));
-            })
-          }
-        >
-          {editing
-            ? "حفظ التعديل"
-            : kind === "count"
-              ? "بدء الجرد وقفل الموقع"
-              : "حفظ مسودة"}
-        </button>
-        {editing&&<button onClick={()=>{setEditing(null);setLines([]);}}>إغلاق تعديل المسودة</button>}
-        <div className="table-wrap inventory-documents"><table>
-          <thead>
-            <tr>
-              <th>المستند</th>
-              <th>النوع</th>
-              <th>الحالة</th>
-              <th>العمليات</th>
-            </tr>
-          </thead>
-          <tbody>
-            {!docs.length && <tr><td colSpan={4} className="inventory-empty">لا توجد مستندات بعد. أنشئ مسودة لتسجيل أول حركة مخزنية.</td></tr>}
-            {docs.map((d) => {
-              const document = String(d.id),
-                version = Number(d.version);
-              return (
-                <tr key={document}>
-                  <td>{document}</td>
-                  <td>{{receipt:"استلام",issue:"صرف",transfer:"تحويل",count:"جرد",reversal:"عكس"}[String(d.kind)]}</td>
-                  <td>{{draft:"مسودة",posted:"معتمد",review:"قيد المراجعة",cancelled:"ملغى"}[String(d.state)]}</td>
-                  <td>
-                    <button onClick={()=>command({op:"details",document})}>تفاصيل</button>
-                    {d.state === "draft" && (
-                      <button
-                        onClick={() => {
-                          setEditing(d);
-                          const draftLines=JSON.parse(String(d.lines)) as StockLine[];
-                          setLocation(d.location?String(d.location):draftLines[0]?.location??"");
-                          setDest(draftLines[0]?.destination??"");
-                          setKind(d.kind as typeof kind);
-                          setLines(draftLines);
-                        }}
-                      >
-                        تعديل
-                      </button>
-                    )}
-                    {d.state === "draft" && d.kind === "count" ? (
-                      <button
-                        onClick={() =>
-                          command({ op: "review", document, version })
-                        }
-                      >
-                        مراجعة
-                      </button>
-                    ) : (
-                      (d.state === "draft" || d.state === "review") && (
-                        <button
-                          onClick={() =>
-                            command({
-                              op: "post",
-                              document,
-                              version,
-                              command: "post:" + document + ":" + version,
-                            })
-                          }
-                        >
-                          اعتماد
-                        </button>
-                      )
-                    )}
-                    {(d.state === "draft" || d.state === "review") && (
-                      <button
-                        onClick={() =>
-                          command({ op: "cancel", document, version })
-                        }
-                      >
-                        إلغاء
-                      </button>
-                    )}
-                    {d.state === "posted" && d.kind !== "reversal" && (
-                      <button
-                        onClick={() =>
-                          command({
-                            op: "reverse",
-                            document,
-                            command: "reverse:" + document,
-                          })
-                        }
-                      >
-                        عكس المستند
-                      </button>
-                    )}
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table></div>
-        <button onClick={()=>{if(window.confirm("إنشاء نسخة احتياطية وإعادة احتساب الأرصدة من الحركات؟"))command({op:"rebuild"})}}>إعادة احتساب الأرصدة</button>
-        <button onClick={() => command({ op: "balances" })}>الأرصدة</button>
-        <button onClick={() => command({ op: "reconcile" })}>
-          مطابقة السجل
-        </button>
-        <button
-          disabled={!item}
-          onClick={() => command({ op: "history", item })}
-        >
-          حركات الصنف
-        </button>
-        <button
-          onClick={() =>
-            void perform(async () =>
-              setMessage(
-                (await window.warehouse.recovery.backup()) ?? "تم الإلغاء",
-              ),
-            )
-          }
-        >
-          نسخة احتياطية
-        </button>
-        <button
-          onClick={() => {
-            if (
-              window.confirm(
-                "استبدال البيانات بنسخة احتياطية وإعادة تشغيل التطبيق؟",
-              )
-            )
-              void perform(async () => {
-                await window.warehouse.recovery.restore();
-              });
-          }}
-        >
-          استعادة نسخة
-        </button>
-        <table>
-          <tbody>
-            {result.map((r, i) => (
-              <tr key={i}>
-                {Object.entries(r).map(([key, value]) => (
-                  <td key={key}>
-                    {labels[key]??key}: {display(key,value)}
-                  </td>
-                ))}
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </fieldset>
-    </section>
-  );
+
+  function documentActions(doc: DocumentSummary) {
+    return <>
+      <button onClick={() => { setResult([]); setParams({ document: doc.id }); }}>تفاصيل</button>
+      {doc.status === "DRAFT" && !doc.countSessionId && <>
+        {canEdit && <button disabled={Boolean(countEditing)} onClick={() => void perform(() => edit("document", doc.id))}>تعديل</button>}
+        {canPost && <button onClick={() => confirm("post", "document", doc)}>اعتماد</button>}
+        {canEdit && <button onClick={() => confirm("cancel", "document", doc)}>إلغاء</button>}
+      </>}
+      {doc.status === "POSTED" && !doc.isCompensation && can("reverse") && (!doc.countSessionId || canCount)
+        && <button onClick={() => confirm("reverse", "document", doc)}>عكس المستند</button>}
+    </>;
+  }
+
+  function countActions(count: CountSessionSummary) {
+    const editable = count.status === "DRAFT" && canCount && canEdit;
+    return <>
+      <button onClick={() => { setResult([]); setParams({ count: count.id }); }}>تفاصيل</button>
+      {editable && <button disabled={Boolean(countEditing)} onClick={() => void perform(() => edit("count", count.id))}>تعديل</button>}
+      {count.status === "DRAFT" && canCount && <button disabled={countEditing?.id === count.id} onClick={() => void perform(async () => {
+        await api.reviewCountSession({ session: count.id, version: count.version });
+        history.showAfterMutation("count", count.id);
+        setMessage("تمت مراجعة الجرد");
+        history.refresh("count");
+      })}>مراجعة</button>}
+      {count.status === "REVIEW" && canCount && canPost && <button onClick={() => confirm("post", "count", count)}>اعتماد</button>}
+      {(count.status === "DRAFT" || count.status === "REVIEW") && canCount && canEdit &&
+        <button onClick={() => confirm("cancel", "count", count)}>إلغاء</button>}
+    </>;
+  }
+
+  const confirmationData = confirmationRequest.state.status === "success" ? confirmationRequest.state.data : null;
+  return <section dir="rtl" className="inventory-page">
+    <PageTitle title="عمليات المخزون" />
+    {message && <p className="notice inventory-feedback" role="status">{message}</p>}
+    {countSaveProgress && <p role="status">{countSaveProgress}</p>}
+    {directoryRequest.state.status === "error" && <p role="alert" className="notice notice-error">
+      {warehouseError(directoryRequest.state.error)} <button onClick={directoryRequest.retry}>إعادة المحاولة</button>
+    </p>}
+    <fieldset disabled={busy}>
+      <div className="warehouse-toolbar">
+        <Link className="button button-secondary" to="/inventory/history">سجل الحركات</Link>
+        <Link className="button button-secondary" to="/inventory/balances">أرصدة المخزون</Link>
+        <Link className="button button-secondary" to="/warehouses">إدارة المخازن ومواقع التخزين</Link>
+        <button onClick={refreshDirectory}>تحديث المواقع والمستندات</button>
+        {((conflict && editing?.kind === "document") || countNeedsReload) && editing && <button onClick={() => void perform(async () => {
+          await edit(editing.kind, editing.detail.id, countNeedsReload);
+          history.refresh(editing.kind);
+        })}>تحميل النسخة الحالية من المسودة</button>}
+      </div>
+      <OperationEditor editor={editor} directory={directory} indexedPlaces={indexedPlaces}
+        itemLabel={itemLabel} placeLabel={placeLabel} perform={perform} />
+
+      <OperationHistory history={history} itemLabel={itemLabel} unitLabel={unitLabel} placeLabel={placeLabel}
+        documentActions={documentActions} countActions={countActions} diagnostics={<>
+      <button onClick={() => void perform(async () => {
+        setParams({});
+        setResult((await api.execute({ op: "balances" })).rows ?? []);
+        refreshDirectory();
+      })}>الأرصدة</button>
+      <button onClick={() => void perform(async () => {
+        setParams({});
+        const rows = (await api.execute({ op: "reconcile" })).rows ?? [];
+        setResult(rows);
+        setMessage(rows.length ? "توجد فروق في سجل الأرصدة" : "تطابق الأرصدة سجل الحركات");
+      })}>مطابقة السجل</button>
+      {item && <Link className="button button-secondary" to={"/inventory/history?" + new URLSearchParams({ item })}>حركات الصنف</Link>}
+      {can("restore") && <button onClick={() => {
+        if (window.confirm("إنشاء نسخة احتياطية وإعادة احتساب الأرصدة من الحركات؟")) void perform(async () => {
+          await api.execute({ op: "rebuild" });
+          setResult([]);
+          setMessage("أُعيد احتساب الأرصدة");
+        });
+      }}>إعادة احتساب الأرصدة</button>}
+      {can("backup") && <button onClick={() => void perform(async () => {
+        await window.warehouse.recovery.backup();
+        setMessage("اكتمل طلب النسخ الاحتياطي");
+      })}>نسخة احتياطية</button>}
+      {can("restore") && <button onClick={() => {
+        if (window.confirm("استبدال البيانات بنسخة احتياطية وإعادة تشغيل التطبيق؟")) void perform(async () => {
+          await window.warehouse.recovery.restore();
+        });
+      }}>استعادة نسخة</button>}
+
+        </>} />
+      {!view && result.length > 0 && <table><tbody>{result.map((row, index) => <tr key={index}>
+        <td><bdi>{itemLabel(String(row.item))}</bdi></td>
+        <td>{placeLabel(String(row.location))}</td>
+        {["thousandths", "qty", "ledger"].filter(key => key in row).map(key => <td key={key}>
+          <bdi>{row[key] === null ? "غير متوفر" : baseQuantity(String(row[key])).replace(/^-/, "−")}</bdi>
+        </td>)}
+      </tr>)}</tbody></table>}
+    </fieldset>
+    {confirmation && <Dialog title={confirmationLabels[confirmation.action]} submitLabel={confirmationLabels[confirmation.action]}
+      submitDisabled={busy || !confirmationData} onClose={() => setConfirmation(null)} cancelLabel="رجوع"
+      onSubmit={event => { event.preventDefault(); if (confirmationData) void perform(() => executeConfirmation(confirmation)); }}>
+      <p><bdi>{confirmation.id}</bdi></p>
+      {confirmationRequest.state.status === "loading" && <p role="status">جارٍ تحميل ملخص العملية…</p>}
+      {confirmationRequest.state.status === "error" && <p role="alert">{confirmationRequest.state.message}</p>}
+      {confirmation.action === "cancel" && <p>سيتم إلغاء {confirmation.target === "count" ? "جلسة الجرد وتحرير الموقع" : "المسودة"}.</p>}
+      {confirmationData?.kind === "count" && confirmation.action === "post" && <>
+        <p>سيُنشأ مستند تسوية للفروق المراجعة.</p>
+        <CountQuantities count={confirmationData.detail} itemLabel={itemLabel} unitLabel={unitLabel} />
+      </>}
+      {confirmationData?.kind === "document" && <>
+        <p>{documentTypes[confirmationData.detail.type]}</p>
+        {confirmation.action === "reverse" && <>
+          <p>ينشئ العكس مستندًا تعويضيًا بحركات مقابلة مع الاحتفاظ بسجل المستند الأصلي.</p>
+          <ul>{confirmationData.detail.movements.map((movement, index) => <li key={index}>
+            <bdi>{itemLabel(movement.item)}</bdi> · {placeLabel(movement.location)} · <bdi>{baseQuantity(movement.deltaThousandths)}</bdi>
+          </li>)}</ul>
+          {!confirmationData.detail.movements.length && <p>لا توجد حركات مخزون في هذا المستند.</p>}
+        </>}
+      </>}
+    </Dialog>}
+  </section>;
 }

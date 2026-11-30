@@ -8,6 +8,7 @@ import type { buildSync } from "esbuild";
 const cases = [
   "navigation and access",
   "scoped overview and balances",
+  "balance pagination and filter reset",
   "stock item identity and totals",
   "warehouse reporting and search",
   "movement cursor, errors, and stale requests",
@@ -15,6 +16,14 @@ const cases = [
   "session expiration, logout, and account switching",
   "stock operations lookup and document flows",
   "stock operations session isolation",
+  "document filters, paging, and pending commands",
+  "count batch partial success and stale reload",
+  "Catalog list ownership and current-filter invalidation",
+  "Barcode row lookup and label ownership",
+  "Operations read failures and cursors settle independently",
+  "Historical location requests survive detail changes without duplicate IPC",
+  "Leaving Operations stops unsent count batches and obsolete navigation",
+  "Location tree roving focus and dialog focus restoration",
 ];
 
 let results: Record<string, string | null>;

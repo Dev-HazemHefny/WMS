@@ -1,3 +1,4 @@
+import { assertNoActiveCountUsage } from "../active-count-usage";
 import type {
   CreateVariantInput,
   IdPayload,
@@ -52,36 +53,39 @@ export function createVariantUseCases(ctx: ProductContext) {
       return toVariantView(variant);
     },
     updateVariant(input: UpdateVariantInput): VariantView {
-      const current = requireVariant(input.id);
-      const product = requireProduct(current.productId);
-      if (product.productType !== "with_variants") {
-        throw new DomainError("VARIANTS_NOT_ALLOWED", "لا يمكن تعديل متغيرات لصنف عادي");
-      }
-      const name = parseRequiredText(input.name, "اسم المتغير");
-      const sku = parseSku(input.sku);
-      const parsed = parseAttributes(input.attributes);
-      reserveSku(sku, current.id);
-      const signatureOwner = deps.variants.findBySignature(product.id, parsed.signature);
-      if (signatureOwner && signatureOwner !== current.id) {
-        throw new DomainError("DUPLICATE_VARIANT", "لا يمكن تكرار نفس مجموعة خصائص المتغير لنفس المنتج");
-      }
-      if (input.baseUnitId !== current.baseUnitId) {
-        requireActiveUnit(input.baseUnitId);
-        if (deps.packaging.listForOwner("variant", current.id).length > 0) {
-          throw new DomainError("BASE_UNIT_LOCKED", "لا يمكن تغيير وحدة المتغير بعد تعريف وحدات التعبئة");
+      return deps.uow.run(() => {
+        const current = requireVariant(input.id);
+        const product = requireProduct(current.productId);
+        if (product.productType !== "with_variants") {
+          throw new DomainError("VARIANTS_NOT_ALLOWED", "لا يمكن تعديل متغيرات لصنف عادي");
         }
-      }
-      const variant: StoredVariant = {
-        ...current,
-        name,
-        sku,
-        baseUnitId: input.baseUnitId,
-        attributesSignature: parsed.signature,
-        updatedAt: deps.clock.nowIso(),
-        attributes: parsed.items.map((item) => ({ id: deps.ids.next(), ...item }))
-      };
-      deps.uow.run(() => deps.variants.update(variant));
-      return toVariantView(variant);
+        const name = parseRequiredText(input.name, "اسم المتغير");
+        const sku = parseSku(input.sku);
+        const parsed = parseAttributes(input.attributes);
+        reserveSku(sku, current.id);
+        const signatureOwner = deps.variants.findBySignature(product.id, parsed.signature);
+        if (signatureOwner && signatureOwner !== current.id) {
+          throw new DomainError("DUPLICATE_VARIANT", "لا يمكن تكرار نفس مجموعة خصائص المتغير لنفس المنتج");
+        }
+        if (input.baseUnitId !== current.baseUnitId) {
+          assertNoActiveCountUsage(deps.countUsage, "variant", current.id);
+          requireActiveUnit(input.baseUnitId);
+          if (deps.packaging.listForOwner("variant", current.id).length > 0) {
+            throw new DomainError("BASE_UNIT_LOCKED", "لا يمكن تغيير وحدة المتغير بعد تعريف وحدات التعبئة");
+          }
+        }
+        const variant: StoredVariant = {
+          ...current,
+          name,
+          sku,
+          baseUnitId: input.baseUnitId,
+          attributesSignature: parsed.signature,
+          updatedAt: deps.clock.nowIso(),
+          attributes: parsed.items.map((item) => ({ id: deps.ids.next(), ...item }))
+        };
+        deps.variants.update(variant);
+        return toVariantView(variant);
+      });
     },
     activateVariant({ id }: IdPayload): VariantView {
       const current = requireVariant(id);
@@ -95,22 +99,28 @@ export function createVariantUseCases(ctx: ProductContext) {
       return toVariantView(current);
     },
     deactivateVariant({ id }: IdPayload): VariantView {
-      const current = requireVariant(id);
-      if (current.status !== "inactive") {
-        current.status = "inactive";
-        current.updatedAt = deps.clock.nowIso();
-        deps.variants.update(current);
-      }
-      return toVariantView(current);
+      return deps.uow.run(() => {
+        const current = requireVariant(id);
+        if (current.status !== "inactive") {
+          assertNoActiveCountUsage(deps.countUsage, "variant", id);
+          current.status = "inactive";
+          current.updatedAt = deps.clock.nowIso();
+          deps.variants.update(current);
+        }
+        return toVariantView(current);
+      });
     },
     deleteVariant({ id }: IdPayload): void {
-      const current = requireVariant(id);
-      const dependents = deps.variants.countDependents(current.id);
-      assertCanDeleteReferenced(
-        dependents.barcodes + dependents.packaging,
-        "لا يمكن حذف المتغير لوجود باركود أو وحدات تعبئة مرتبطة به. يمكنك تعطيله بدلًا من ذلك."
-      );
-      deps.variants.delete(current.id);
+      return deps.uow.run(() => {
+        const current = requireVariant(id);
+        assertNoActiveCountUsage(deps.countUsage, "variant", id);
+        const dependents = deps.variants.countDependents(current.id);
+        assertCanDeleteReferenced(
+          dependents.barcodes + dependents.packaging,
+          "لا يمكن حذف المتغير لوجود باركود أو وحدات تعبئة مرتبطة به. يمكنك تعطيله بدلًا من ذلك."
+        );
+        deps.variants.delete(current.id);
+      });
     }
   };
 }

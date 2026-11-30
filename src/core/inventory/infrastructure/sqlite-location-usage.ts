@@ -8,9 +8,17 @@ export function createSqliteLocationUsage(db: Database.Database): LocationUsageP
     SELECT
       EXISTS(SELECT 1 FROM balances WHERE location IN scope AND qty>0) positive_stock,
       EXISTS(SELECT 1 FROM movements WHERE location IN scope) movements,
-      EXISTS(SELECT 1 FROM documents d,json_each(d.lines) line
-        WHERE d.state IN ('draft','review') AND
-          (json_extract(line.value,'$.location') IN scope OR json_extract(line.value,'$.destination') IN scope)) pending,
+      (EXISTS(SELECT 1 FROM document_lines l JOIN documents d ON d.id=l.document
+        WHERE l.source IN scope AND d.state='draft')
+      OR EXISTS(SELECT 1 FROM document_lines l JOIN documents d ON d.id=l.document
+        WHERE l.destination IN scope AND d.state='draft')
+      OR EXISTS(SELECT 1 FROM document_lines l JOIN documents d ON d.id=l.document
+        WHERE l.unresolved_source IN scope AND d.state='draft')
+      OR EXISTS(SELECT 1 FROM document_lines l JOIN documents d ON d.id=l.document
+        WHERE l.unresolved_destination IN scope AND d.state='draft')
+      OR EXISTS(SELECT 1 FROM count_lines l JOIN count_sessions c ON c.id=l.document
+        WHERE (l.source IN scope OR l.destination IN scope OR l.unresolved_source IN scope OR l.unresolved_destination IN scope)
+          AND c.state IN ('draft','review'))) pending,
       EXISTS(SELECT 1 FROM count_locks WHERE location IN scope) locks
   `);
   const locks = db.prepare("SELECT location FROM count_locks WHERE location IN (SELECT value FROM json_each(?))");

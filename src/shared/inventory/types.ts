@@ -1,6 +1,10 @@
+import type { StockDocumentType, StockOperationEvent } from "./operations";
+
 export interface StockItemRequest {
   itemId: string;
 }
+
+export type ListStockBalancesRequest = Record<string, never>;
 
 export interface StockBalanceRequest extends StockItemRequest {
   locationId: string;
@@ -14,6 +18,7 @@ export interface InventoryHistoryRequest extends StockItemRequest {
   locationId?: string;
   beforeMovementId?: string;
   limit?: number;
+  includeDocument?: boolean;
 }
 
 export interface LocationStock extends StockBalanceRequest {
@@ -42,7 +47,11 @@ export interface WarehouseStockResult extends WarehouseStockRequest {
 }
 
 export interface InventoryHistoryResult {
-  movements: (StockBalanceRequest & { movementId: string; documentId: string; delta: string })[];
+  movements: (StockBalanceRequest & {
+    movementId: string; documentId: string; delta: string;
+    documentType?: StockDocumentType | null;
+    posted?: StockOperationEvent | null;
+  })[];
   nextBeforeMovementId: string | null;
 }
 

@@ -1,4 +1,5 @@
 import type Database from "better-sqlite3";
+import type { CatalogCountUsage } from "../public";
 import { createBrandUseCases } from "../application/brands";
 import { createCategoryUseCases } from "../application/categories";
 import { systemClock, systemIds, type Clock, type IdGenerator, type ImageStorage, type TransactionEffects, type UnitOfWork } from "../application/ports";
@@ -31,7 +32,7 @@ class SqliteUnitOfWork implements UnitOfWork {
       result = this.db.transaction(() => work({
         onCommit: cleanup => scope.commit.push(cleanup),
         onRollback: cleanup => scope.rollback.push(cleanup),
-      }))();
+      })).immediate();
     } catch (error) {
       this.scope = parent;
       // A failed outer rollback leaves the database outcome uncertain. Keep the files.
@@ -64,7 +65,8 @@ export function createSqliteCatalog(
   db: Database.Database,
   images: ImageStorage,
   clock: Clock = systemClock,
-  ids: IdGenerator = systemIds
+  ids: IdGenerator = systemIds,
+  countUsage?: CatalogCountUsage,
 ) {
   const categories = new SqliteCategoryRepository(db);
   const units = new SqliteUnitRepository(db);
@@ -91,7 +93,7 @@ export function createSqliteCatalog(
   return {
     runMutation: <T>(work: () => T): T => uow.run(work),
     ...createCategoryUseCases({ categories, clock, ids }),
-    ...createUnitUseCases({ units, clock, ids }),
+    ...createUnitUseCases({ units, clock, ids, uow, countUsage }),
     ...createBrandUseCases({ brands, images: catalogImages, clock, ids, uow }),
     ...createProductUseCases({
       categories,
@@ -104,7 +106,8 @@ export function createSqliteCatalog(
       images: catalogImages,
       clock,
       ids,
-      uow
+      uow,
+      countUsage,
     })
   };
 }

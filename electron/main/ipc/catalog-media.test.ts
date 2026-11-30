@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, it, jest } from "@jest/globals";
 import Database from "better-sqlite3";
 import { ipcMain, type IpcMainInvokeEvent } from "electron";
 import fs from "node:fs";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createSqliteCatalog } from "@core/catalog/infrastructure/create-sqlite-catalog";
@@ -88,11 +88,39 @@ afterEach(() => {
   jest.restoreAllMocks();
 });
 
+it("retains Catalog product boolean coercion and validation messages", async () => {
+  await expect(invoke(channels.products.create, { ...productInput, allowDecimalQuantity: "false" }))
+    .resolves.toMatchObject({ ok: true, data: { product: { allowDecimalQuantity: true } } });
+  await expect(invoke(channels.products.create, { ...productInput, sku: "BOOLEAN-FALSE", allowDecimalQuantity: false }))
+    .resolves.toMatchObject({ ok: true, data: { product: { allowDecimalQuantity: false } } });
+  await expect(invoke(channels.products.create, { ...productInput, categoryId: "" }))
+    .resolves.toEqual({ ok: false, error: { code: "VALIDATION_ERROR", message: "التصنيف مطلوب" } });
+});
+
+it("rejects Catalog media storage through a linked directory and preserves data at the target", () => {
+  const target = join(root, "outside-media");
+  mkdirSync(target);
+  writeFileSync(join(target, "fixture.png"), originalBytes);
+  mkdirSync(join(root, "media"));
+  symlinkSync(target, join(root, "media", "products"), "junction");
+  expect(images.read("products/fixture.png")).toBeNull();
+  images.remove("products/fixture.png");
+  expect(() => images.save({ folder: "products", fileName: "new.png", dataUrl: original })).toThrow("Expected a local directory");
+  expect(readdirSync(target)).toEqual(["fixture.png"]);
+  expect(readFileSync(join(target, "fixture.png"))).toEqual(originalBytes);
+});
+
+it.each(["CON.png", "lpt¹.jpeg", "image.png:stream", "image.png.", "trailing.png "])("rejects Windows path alias %s", name => {
+  expect(() => images.save({ folder: "products", fileName: name, dataUrl: original })).toThrow();
+  expect(images.read("products/" + name)).toBeNull();
+});
+
 it("preserves the old product bytes when the stock-history base-unit constraint rejects an update", () => {
   const { product } = catalog.createProduct(productInput);
   const nextUnit = catalog.createUnit({ name: "Box", symbol: "bx", dimension: "count" });
-  db.prepare("INSERT INTO documents (id,kind,state,lines) VALUES ('fixture','receipt','draft',?)")
-    .run(JSON.stringify([{ item: "p:" + product.id, location: "fixture", quantity: "1" }]));
+  db.exec("INSERT INTO documents (id,kind,state) VALUES ('fixture','receipt','draft')");
+  db.prepare("INSERT INTO document_lines(document,ordinal,item,unresolved_source,quantity) VALUES('fixture',0,?,'fixture','1')")
+    .run("p:" + product.id);
   expect(() => catalog.updateProduct(product.id, {
     ...productInput, baseUnitId: nextUnit.id, imageDataUrl: sameFormat,
   })).toThrow(expect.objectContaining({ code: "CONSTRAINT" }));

@@ -1,12 +1,28 @@
 export const IPC_CHANNELS = {
   identity: { capabilities: "identity:capabilities" },
   inventory: {
+    listStockBalances: "inventory:list-stock-balances",
     getStockBalance: "inventory:get-stock-balance",
     getStockItemStock: "inventory:get-stock-item-stock",
     getWarehouseStock: "inventory:get-warehouse-stock",
     getAvailableQuantity: "inventory:get-available-quantity",
     getInventoryHistory: "inventory:get-history",
     verifyBalanceConsistency: "inventory:verify-consistency",
+    listDocuments: "inventory:list-documents",
+    getDocument: "inventory:get-document",
+    createDraft: "inventory:create-draft",
+    updateDraft: "inventory:update-draft",
+    cancelDraft: "inventory:cancel-draft",
+    postDocument: "inventory:post-document",
+    reverseDocument: "inventory:reverse-document",
+    listCountSessions: "inventory:list-count-sessions",
+    getCountSession: "inventory:get-count-session",
+    startCountSession: "inventory:start-count-session",
+    updateCountActuals: "inventory:update-count-actuals",
+    reviewCountSession: "inventory:review-count-session",
+    saveCountActualsBatch: "inventory:save-count-actuals-batch",
+    postCountSession: "inventory:post-count-session",
+    cancelCountSession: "inventory:cancel-count-session",
   },
   warehouses: {
     branches: {

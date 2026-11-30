@@ -6,6 +6,7 @@ import { createSqliteIdentity } from "@core/identity/infrastructure/create-sqlit
 import type { Identity } from "@core/identity/public";
 import { createSqliteCatalog } from "@core/catalog/infrastructure/create-sqlite-catalog";
 import { FileImageStorage } from "@core/catalog/infrastructure/file-image-storage";
+import { createSqliteCatalogCountUsage } from "@core/inventory/infrastructure/sqlite-catalog-count-usage";
 import { app, BrowserWindow } from "electron";
 import { join } from "node:path";
 import { initializeDatabase, closeDatabase } from "./database";
@@ -86,7 +87,7 @@ else {
       const identity = createSqliteIdentity(db);
       unregisterIpcHandlers = registerIpcHandlers(
         db,
-        createSqliteCatalog(db, new FileImageStorage(join(dir, "media"))),
+        createSqliteCatalog(db, new FileImageStorage(join(dir, "media")), undefined, undefined, createSqliteCatalogCountUsage(db)),
         identity,
       );
       window = await createWindow(identity);

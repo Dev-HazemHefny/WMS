@@ -98,12 +98,30 @@ export class SqliteVariantRepository implements VariantRepository {
   findById(id: string): StoredVariant | null {
     const row = this.db.prepare("SELECT * FROM product_variants WHERE id = ?").get(id) as VariantRow | undefined;
     if (!row) return null;
-    return this.hydrate(row);
+    const attributes = this.db.prepare("SELECT id, name, value FROM product_variant_attributes WHERE variant_id = ? ORDER BY name COLLATE NOCASE").all(id) as VariantAttribute[];
+    return this.hydrate(row, attributes);
   }
 
-  listByProduct(productId: string): StoredVariant[] {
-    const rows = this.db.prepare("SELECT * FROM product_variants WHERE product_id = ? ORDER BY name COLLATE NOCASE").all(productId) as VariantRow[];
-    return rows.map((row) => this.hydrate(row));
+  listByProduct(productId: string): ReturnType<VariantRepository["listByProduct"]> {
+    const rows = this.db.prepare<[string], VariantRow & { unit_name: string | null; unit_symbol: string | null }>(`
+      SELECT v.*, u.name AS unit_name, u.symbol AS unit_symbol
+      FROM product_variants v LEFT JOIN units u ON u.id=v.base_unit_id
+      WHERE v.product_id=? ORDER BY v.name COLLATE NOCASE`).all(productId);
+    if (!rows.length) return [];
+    const attributes = this.db.prepare<[string], VariantAttribute & { variant_id: string }>(`
+      SELECT a.variant_id, a.id, a.name, a.value
+      FROM product_variants v JOIN product_variant_attributes a ON a.variant_id=v.id
+      WHERE v.product_id=? ORDER BY a.name COLLATE NOCASE`).all(productId);
+    const byVariant = new Map<string, VariantAttribute[]>();
+    for (const { variant_id, ...attribute } of attributes) {
+      const group = byVariant.get(variant_id);
+      if (group) group.push(attribute);
+      else byVariant.set(variant_id, [attribute]);
+    }
+    return rows.map(row => ({
+      variant: this.hydrate(row, byVariant.get(row.id) ?? []),
+      unit: row.unit_name === null ? null : { name: row.unit_name, symbol: row.unit_symbol ?? "" },
+    }));
   }
 
   list(query: VariantListQuery): Page<VariantListItem> {
@@ -154,8 +172,7 @@ export class SqliteVariantRepository implements VariantRepository {
       (SELECT COUNT(*) FROM product_variant_packaging_units WHERE variant_id = ?) AS packaging`).get(id, id) as { barcodes: number; packaging: number };
   }
 
-  private hydrate(row: VariantRow): StoredVariant {
-    const attributes = this.db.prepare("SELECT id, name, value FROM product_variant_attributes WHERE variant_id = ? ORDER BY name COLLATE NOCASE").all(row.id) as VariantAttribute[];
+  private hydrate(row: VariantRow, attributes: VariantAttribute[]): StoredVariant {
     return {
       id: row.id,
       productId: row.product_id,

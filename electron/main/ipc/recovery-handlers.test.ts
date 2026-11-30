@@ -50,7 +50,7 @@ function start(action: Action) {
 
 function state() {
   return {
-    files: readdirSync(root, { recursive: true }).sort(),
+    files: readdirSync(root, { recursive: true, encoding: "utf8" }).sort(),
     active: activeDirectory(root),
     operators: db.prepare("SELECT * FROM operators ORDER BY id").all(),
     roles: db.prepare("SELECT * FROM operator_roles ORDER BY operator,role").all(),
@@ -67,6 +67,7 @@ function expectNoEffects(before: ReturnType<typeof state>) {
 
 beforeEach(async () => {
   jest.resetAllMocks();
+  jest.spyOn(console, "error").mockImplementation(() => {});
   root = mkdtempSync(join(tmpdir(), "wms-recovery-ipc-"));
   db = new Database(join(root, "warehouse.sqlite"));
   runMigrations(db);
@@ -86,6 +87,7 @@ afterEach(() => {
   forgetWindow(windowId);
   db.close();
   rmSync(root, { recursive: true, force: true });
+  jest.restoreAllMocks();
 });
 
 it.each<Action>(["backup", "restore"])("rejects %s when the same actor logs back in while the directory dialog is open", async action => {
@@ -171,4 +173,23 @@ it("stages, activates, audits and requests a relaunch for an uninterrupted resto
   expect(state().audit).toMatchObject([{ actor, action: "restore", target: dataset }]);
   expect(app.relaunch).toHaveBeenCalledTimes(1);
   expect(app.exit).toHaveBeenCalledWith(0);
+});
+
+it.each<Action>(["backup", "restore"])("cleans up the owned %s output when its audit insert fails", async action => {
+  db.exec(`CREATE TEMP TRIGGER inject_recovery_audit_failure BEFORE INSERT ON audit
+    WHEN NEW.action IN ('backup','restore') BEGIN SELECT RAISE(ABORT,'fixture'); END`);
+  const before = state();
+  const pending = start(action);
+  pending.select();
+  await expect(pending.result).resolves.toMatchObject({ ok: false, error: { code: "INTERNAL_ERROR" } });
+  const after = state();
+  expect(after.files.filter(path => /^\.?((wms|restore)-staging-|dataset-|active-dataset|restore-pending)/.test(path))).toEqual([]);
+  expect(after.active).toBe(before.active);
+  expect(after.audit).toEqual(before.audit);
+  expect(after.operators).toEqual(before.operators);
+  expect(after.roles).toEqual(before.roles);
+  if (action === "backup") expect(readdirSync(join(root, "export"))).toEqual([]);
+  else expect(readdirSync(join(root, "backups"))).toHaveLength(1); // Completed pre-restore safety snapshot.
+  expect(app.relaunch).not.toHaveBeenCalled();
+  expect(app.exit).not.toHaveBeenCalled();
 });

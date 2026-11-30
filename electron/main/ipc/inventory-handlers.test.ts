@@ -4,6 +4,9 @@ import { app, dialog, ipcMain, type IpcMainInvokeEvent } from "electron";
 import { createSqliteCatalog } from "@core/catalog/infrastructure/create-sqlite-catalog";
 import { createSqliteIdentity } from "@core/identity/infrastructure/create-sqlite-identity";
 import type { InventoryHistoryResult } from "@shared/inventory/types";
+import type { CountPostResult, CountSessionDetail, DocumentDetail, DocumentSummary, OperationPage } from "@shared/inventory/operations";
+import { COUNT_ACTUALS_BATCH_LIMIT, operationSchemas } from "@shared/inventory/operation-schemas";
+import { createSqliteCatalogCountUsage } from "@core/inventory/infrastructure/sqlite-catalog-count-usage";
 import { IPC_CHANNELS } from "@shared/ipc/channels";
 import type { IpcResult } from "@shared/ipc/result";
 import type { StockCommand } from "@shared/ipc/stock";
@@ -15,6 +18,7 @@ import { registerIdentityHandlers } from "./identity-handlers";
 import { registerIpcHandlers } from "./index";
 import { registerInventoryHandlers } from "./inventory-handlers";
 import { registerRecoveryHandlers } from "./recovery-handlers";
+import { registerStockOperationHandlers } from "./stock-operation-handlers";
 import { registerWarehouseHandlers } from "./warehouse-handlers";
 
 jest.mock("electron", () => ({
@@ -24,7 +28,8 @@ jest.mock("electron", () => ({
 }));
 
 const { catalog: C, warehouses: W, inventory: I } = IPC_CHANNELS;
-const queryChannels: readonly string[] = Object.values(I);
+const operationChannels = Object.keys(operationSchemas).map(method => I[method as keyof typeof operationSchemas]);
+const queryChannels: readonly string[] = Object.entries(I).filter(([method]) => !(method in operationSchemas)).map(([, channel]) => channel);
 const frame = { url: "file:///inventory-test/index.html" };
 const event = { sender: { id: 91, mainFrame: frame }, senderFrame: frame };
 const anotherWindow = { ...event, sender: { ...event.sender, id: 92 } };
@@ -53,7 +58,7 @@ async function invoke<T>(channel: string, input?: unknown, sender: unknown = eve
 async function ok<T>(channel: string, input?: unknown): Promise<T> {
   const result = await invoke<T>(channel, input);
   if (!result.ok) throw Error(result.error.code + " " + result.error.message);
-  if (queryChannels.includes(channel)) expect(JSON.parse(JSON.stringify(result))).toStrictEqual(result);
+  if (queryChannels.includes(channel) || (operationChannels as string[]).includes(channel)) expect(JSON.parse(JSON.stringify(result))).toStrictEqual(result);
   return result.data;
 }
 
@@ -64,9 +69,200 @@ async function denied(channel: string, input: unknown, code: string, sender?: un
 const login = (name: string, setup = false) => ok("identity:login", { name, password, setup });
 const balanceRequest = () => ({ itemId, locationId });
 const stock = (command: StockCommand) => ok<{ id: string }>("inventory:execute", command);
-const createCatalog = () => createSqliteCatalog(db, imageStorage);
+const createCatalog = () => createSqliteCatalog(db, imageStorage, undefined, undefined, createSqliteCatalogCountUsage(db));
 const registerApplication = () => registerIpcHandlers(db, createCatalog(), identity);
 const unusedFactory = (): never => { throw Error("Unexpected factory call"); };
+
+describe("named stock operations", () => {
+  beforeEach(seedInventory);
+
+  it("preserves legacy draft validation and the named validation response", async () => {
+    const line = { item: itemId, location: locationId, quantity: "" };
+    await expect(invoke(I.createDraft, { type: "RECEIPT", lines: [line] })).resolves.toEqual({
+      ok: false, error: { code: "VALIDATION_ERROR", message: "بيانات الطلب غير صالحة" },
+    });
+    const { id } = await stock({ op: "draft", kind: "receipt", lines: [line] });
+    expect(await ok("inventory:execute", { op: "details", document: id })).toEqual({ rows: [line] });
+    await denied(I.updateDraft, { document: id, version: 2, lines: [{ ...line, quantity: "bad" }] }, "VERSION_CONFLICT");
+    await denied(I.postDocument, { document: id, version: 1, command: "invalid-quantity" }, "INVALID_QUANTITY");
+    expect(await ok(I.getDocument, { document: id })).toMatchObject({ status: "DRAFT", version: 1 });
+  });
+
+  it("preserves named count preflight and legacy target-dependent grants", async () => {
+    const { id: session } = await ok<{ id: string }>(I.startCountSession, { location: locationId });
+    await ok("identity:add", { name: "stock-clerk", password, roles: ["clerk"] });
+    await ok("identity:add", { name: "stock-supervisor", password, roles: ["supervisor"] });
+    await ok("identity:add", { name: "stock-combined", password, roles: ["clerk", "supervisor"] });
+    const namedCancel = { session, version: 1 };
+    const legacyCancel = { op: "cancel", document: session, version: 1 };
+    await login("stock-clerk");
+    await denied(I.cancelCountSession, namedCancel, "FORBIDDEN");
+    await denied(I.cancelCountSession, { ...namedCancel, session: "missing" }, "FORBIDDEN");
+    await denied("inventory:execute", legacyCancel, "FORBIDDEN");
+    await denied("inventory:execute", { ...legacyCancel, document: "missing" }, "DOCUMENT_NOT_FOUND");
+    await login("stock-supervisor");
+    await denied(I.cancelCountSession, namedCancel, "FORBIDDEN");
+    await denied("inventory:execute", legacyCancel, "FORBIDDEN");
+    await ok(I.reviewCountSession, namedCancel);
+    await login("stock-combined");
+    await denied(I.cancelDraft, { document: session, version: 2 }, "DOCUMENT_NOT_FOUND");
+    await ok(I.cancelCountSession, { ...namedCancel, version: 2 });
+    expect(await ok(I.getCountSession, { session })).toMatchObject({ status: "CANCELLED", version: 3 });
+  });
+
+  it("bounds count batches, authorizes both grants and retains both replacement contracts", async () => {
+    await post("receipt", "1");
+    const { id: session } = await ok<{ id: string }>(I.startCountSession, { location: locationId });
+    const changes = [{ item: itemId, quantity: "0" }];
+    const request = { session, version: 1, changes };
+    for (const invalid of [
+      { ...request, changes: [] }, { ...request, changes: Array(COUNT_ACTUALS_BATCH_LIMIT + 1).fill(changes[0]) },
+      { ...request, actor: "admin" }, { ...request, changes: [{ ...changes[0], remove: true }] },
+      { ...request, changes: [{ ...changes[0], quantity: 0 }] },
+    ]) await denied(I.saveCountActualsBatch, invalid, "VALIDATION_ERROR");
+    await denied(I.saveCountActualsBatch, request, "UNTRUSTED_SENDER", anotherWindow);
+    await denied(I.saveCountActualsBatch, { ...request, changes: [...changes, ...changes] }, "INVALID_COUNT_LINE");
+    expect(await ok(I.saveCountActualsBatch, request)).toEqual({ id: session, version: 2 });
+    await denied(C.products.deactivate, { id: itemId.slice(2) }, "CATALOG_IN_ACTIVE_COUNT");
+    await denied(I.saveCountActualsBatch, request, "VERSION_CONFLICT");
+    await ok(I.updateCountActuals, { session, version: 2, location: locationId, actuals: [{ item: otherItemId, quantity: "1" }] });
+    expect(await ok<CountSessionDetail>(I.getCountSession, { session })).toMatchObject({
+      lines: expect.arrayContaining([expect.objectContaining({ item: itemId, actual: null })]),
+    });
+    await stock({ op: "edit", document: session, version: 3, lines: [{ item: itemId, location: locationId, quantity: "0" }] });
+    const detail = await ok<CountSessionDetail>(I.getCountSession, { session });
+    expect(detail.lines.map(line => [line.item, line.actual?.quantity])).toEqual([[itemId, "0"]]);
+    await ok("identity:add", { name: "batch-clerk", password, roles: ["clerk"] });
+    await login("batch-clerk");
+    await denied(I.saveCountActualsBatch, { ...request, version: 4 }, "FORBIDDEN");
+  });
+
+  it("uses the same receipt and exact snapshots for named and legacy posting and reversal", async () => {
+    const { id } = await ok<{ id: string }>(I.createDraft, {
+      type: "RECEIPT", lines: [{ item: itemId, location: locationId, quantity: maxQuantity }],
+    });
+    const request = { document: id, version: 1, command: "named-receipt" };
+    expect(await ok(I.postDocument, request)).toEqual({ id });
+    expect(db.prepare("SELECT fingerprint FROM receipts WHERE command=?").pluck().get(request.command))
+      .toBe(`{"op":"post","document":"${id}","version":1,"command":"named-receipt"}`);
+    expect(await stock({ op: "post", ...request })).toEqual({ id });
+    await denied(I.postDocument, { ...request, version: 2 }, "COMMAND_CONFLICT");
+    const detail = await ok<DocumentDetail>(I.getDocument, { document: id });
+    expect(detail).toMatchObject({ id, status: "POSTED", posted: { actorId: identity.actor(91) },
+      lines: [{ baseThousandths: maxInteger.toString(), quantity: maxQuantity, baseUnit: baseUnitId }] });
+    const history = await ok<InventoryHistoryResult>(I.getInventoryHistory, { itemId, includeDocument: true });
+    expect(history.movements).toEqual([expect.objectContaining({
+      documentId: id, documentType: "RECEIPT", posted: detail.posted, delta: maxQuantity,
+    })]);
+    const compensation = await stock({ op: "reverse", document: id, command: "legacy-reverse" });
+    expect(db.prepare("SELECT fingerprint FROM receipts WHERE command=?").pluck().get("legacy-reverse"))
+      .toBe(`{"op":"reverse","document":"${id}","command":"legacy-reverse"}`);
+    expect(await ok(I.reverseDocument, { document: id, command: "legacy-reverse" })).toEqual(compensation);
+    expect(await ok(I.getDocument, { document: compensation.id })).toMatchObject({
+      originalDocumentId: id, isCompensation: true, movements: [{ deltaThousandths: "-" + maxInteger }],
+    });
+    expect(await ok(I.getDocument, { document: id })).toMatchObject({
+      status: "REVERSED", compensationDocumentId: compensation.id, reversed: { actorId: identity.actor(91) },
+    });
+    expect(await stock({ op: "reconcile" })).toEqual({ rows: [] });
+    expect(db.prepare("SELECT count(*) n FROM movements").get()).toEqual({ n: 2 });
+  });
+
+  it("paginates and filters adjustments and keeps the reason through posting and reversal", async () => {
+    const lines = [{ item: itemId, location: locationId, quantity: "3.125", adjustment: "INCREASE" }];
+    const { id } = await ok<{ id: string }>(I.createDraft, { type: "ADJUSTMENT", lines, reason: "first reason" });
+    await ok(I.updateDraft, { document: id, version: 1, lines, reason: "corrected reason" });
+    await denied(I.updateDraft, { document: id, version: 1, lines }, "VERSION_CONFLICT");
+    const extra = await ok<{ id: string }>(I.createDraft, { type: "ADJUSTMENT", lines, reason: "other" });
+    const first = await ok<OperationPage<DocumentSummary>>(I.listDocuments, { limit: 1, type: "ADJUSTMENT", status: "DRAFT", search: "ITEM" });
+    expect(first.items.map(row => row.id)).toEqual([extra.id]);
+    expect(first.nextCursor).not.toBeNull();
+    await ok(I.createDraft, { type: "ADJUSTMENT", lines, reason: "newer" });
+    const next = await ok<OperationPage<DocumentSummary>>(I.listDocuments, { limit: 1, type: "ADJUSTMENT", status: "DRAFT", search: "ITEM", cursor: first.nextCursor });
+    expect(next.items.map(row => row.id)).toEqual([id]);
+    expect(next.nextCursor).toBeNull();
+    await ok(I.cancelDraft, { document: extra.id, version: 1 });
+    expect(await ok(I.listDocuments, { type: "ADJUSTMENT", status: "CANCELLED", from: "2000-01-01", to: "2099-12-31" }))
+      .toMatchObject({ items: [{ id: extra.id, status: "CANCELLED" }] });
+    await ok(I.postDocument, { document: id, version: 2, command: "adjustment" });
+    const compensation = await ok<{ id: string }>(I.reverseDocument, { document: id, command: "adjustment-reverse" });
+    expect(await ok(I.getDocument, { document: id })).toMatchObject({ reason: "corrected reason", status: "REVERSED" });
+    expect(await ok(I.getDocument, { document: compensation.id })).toMatchObject({ reason: "corrected reason", isCompensation: true });
+    expect(await stock({ op: "reconcile" })).toEqual({ rows: [] });
+  });
+
+  it("posts and replays count sessions with explicit zero, preserves history and cancels a reviewed session", async () => {
+    await post("receipt", "3.125");
+    const { id: session } = await ok<{ id: string }>(I.startCountSession, { location: locationId });
+    expect(await ok<CountSessionDetail>(I.getCountSession, { session })).toMatchObject({
+      warehouseId, version: 1, lines: [{ actual: null, expectedThousandths: "3125" }],
+    });
+    await denied(I.reviewCountSession, { session, version: 1 }, "INCOMPLETE_COUNT");
+    await denied(I.cancelDraft, { document: session, version: 1 }, "DOCUMENT_NOT_FOUND");
+    await denied(I.updateCountActuals, { session, version: 1, location: otherLocationId, actuals: [] }, "INVALID_COUNT_LINE");
+    await ok(I.updateCountActuals, { session, version: 1, location: locationId, actuals: [{ item: itemId, quantity: "0" }] });
+    await ok(I.reviewCountSession, { session, version: 2 });
+    expect(await ok(I.getCountSession, { session })).toMatchObject({
+      status: "REVIEW", lines: [{ actual: { quantity: "0" }, reviewedThousandths: "0", varianceThousandths: "-3125" }],
+    });
+    const result = await ok<CountPostResult>(I.postCountSession, { session, version: 3, command: "count-post" });
+    expect(result).toEqual({ id: session, countSessionId: session, adjustmentDocumentId: session });
+    expect(await stock({ op: "post", document: session, version: 3, command: "count-post" })).toEqual({ id: session });
+    expect(await ok(I.getDocument, { document: session })).toMatchObject({ type: "ADJUSTMENT", countSessionId: session });
+    await ok(I.reverseDocument, { document: session, command: "count-reverse" });
+    expect(await ok(I.getCountSession, { session })).toMatchObject({ status: "POSTED", adjustmentStatus: "REVERSED" });
+    const empty = await ok<{ id: string }>(I.startCountSession, { location: otherLocationId });
+    await ok(I.reviewCountSession, { session: empty.id, version: 1 });
+    await ok(I.cancelCountSession, { session: empty.id, version: 2 });
+    expect(await ok(I.listCountSessions, { status: "CANCELLED" })).toMatchObject({ items: [{ id: empty.id }] });
+    expect(db.prepare("SELECT count(*) n FROM count_locks").get()).toEqual({ n: 0 });
+    expect(await stock({ op: "reconcile" })).toEqual({ rows: [] });
+  });
+
+  it("checks the trusted frame, rejects identity claims, and reauthorizes replay after role switching", async () => {
+    const { id } = await ok<{ id: string }>(I.createDraft, {
+      type: "RECEIPT", lines: [{ item: itemId, location: locationId, quantity: "2" }],
+    });
+    const request = { document: id, version: 1, command: "guarded" };
+    await denied(I.postDocument, { ...request, actor: "admin" }, "VALIDATION_ERROR");
+    await denied(I.createDraft, { type: "RECEIPT", lines: [{ item: itemId, location: locationId, quantity: 2 }] }, "VALIDATION_ERROR");
+    await denied(I.getDocument, { document: id }, "UNTRUSTED_SENDER", { ...event, senderFrame: { ...frame } });
+    await denied(I.postDocument, request, "UNTRUSTED_SENDER", anotherWindow);
+    trustWindow(anotherWindow.sender.id, url => url === frame.url);
+    await denied(I.postDocument, request, "AUTH_REQUIRED", anotherWindow);
+    expect(db.prepare("SELECT count(*) n FROM movements").get()).toEqual({ n: 0 });
+    await ok(I.postDocument, request);
+    await ok("identity:add", { name: "limited", password, roles: ["clerk"] });
+    await login("limited");
+    await denied(I.postDocument, request, "FORBIDDEN");
+    await denied(I.reverseDocument, { document: id, command: "denied" }, "FORBIDDEN");
+    expect(await ok(I.getDocument, { document: id })).toMatchObject({ status: "POSTED" });
+    expect(db.prepare("SELECT count(*) n FROM movements").get()).toEqual({ n: 1 });
+  });
+
+  it("rolls back a named post that fails after movement insertion and safely retries the same command", async () => {
+    const { id } = await ok<{ id: string }>(I.createDraft, {
+      type: "TRANSFER", lines: [{ item: itemId, location: locationId, destination: otherLocationId, quantity: "1.125" }],
+    });
+    await post("receipt", "3");
+    const request = { document: id, version: 1, command: "failed-transfer" };
+    const effects = () => ["documents", "movements", "balances", "receipts", "audit"].map(table =>
+      db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all());
+    const before = effects();
+    jest.spyOn(console, "error").mockImplementation(() => {});
+    db.exec(`CREATE TRIGGER reject_named_receipt BEFORE INSERT ON receipts
+      WHEN NEW.command='failed-transfer' BEGIN SELECT RAISE(ABORT,'private database details'); END;`);
+    const failure = await invoke(I.postDocument, request);
+    expect(failure).toEqual({ ok: false, error: { code: "INTERNAL_ERROR", message: "حدث خطأ غير متوقع" } });
+    expect(effects()).toEqual(before);
+    db.exec("DROP TRIGGER reject_named_receipt");
+    expect(await ok(I.postDocument, request)).toEqual({ id });
+    expect(await stock({ op: "post", ...request })).toEqual({ id });
+    expect(await ok(I.getStockBalance, balanceRequest())).toMatchObject({ onHand: "1.875" });
+    expect(await ok(I.getStockBalance, { itemId, locationId: otherLocationId })).toMatchObject({ onHand: "1.125" });
+    expect(await stock({ op: "reconcile" })).toEqual({ rows: [] });
+  });
+});
 
 const catalogChannels = Object.values(C).flatMap(group => Object.values(group));
 const warehouseChannels = [
@@ -76,7 +272,7 @@ const warehouseChannels = [
 const identityChannels = ["identity:setup", "identity:login", "identity:add", "identity:logout"];
 const recoveryChannels = ["recovery:backup", "recovery:restore"];
 const applicationChannels = [
-  ...catalogChannels, ...warehouseChannels, ...identityChannels, ...recoveryChannels, ...queryChannels,
+  ...catalogChannels, ...warehouseChannels, ...identityChannels, ...recoveryChannels, ...queryChannels, ...operationChannels,
   IPC_CHANNELS.system.getAppInfo, "inventory:execute",
 ];
 
@@ -165,6 +361,7 @@ it.each([
   { group: "Identity", channels: identityChannels, register: () => registerIdentityHandlers(identity) },
   { group: "Recovery", channels: recoveryChannels, register: () => registerRecoveryHandlers(db, identity) },
   { group: "Inventory queries", channels: queryChannels, register: () => registerInventoryHandlers(unusedFactory) },
+  { group: "Stock operations", channels: operationChannels, register: () => registerStockOperationHandlers({} as Parameters<typeof registerStockOperationHandlers>[0], unusedFactory, unusedFactory) },
 ])("keeps standalone $group registration atomic and independently disposable", ({ channels, register }) => {
   const collision = channels[channels.length - 1];
   const external = jest.fn();
@@ -216,16 +413,19 @@ describe("Inventory queries through application IPC", () => {
   it("reuses the managed database and returns plain DTOs with exact, zero and missing quantities", async () => {
     const request = balanceRequest();
     const fields = { ...request, warehouseId, baseUnitId };
+    await expect(ok(I.listStockBalances, {})).resolves.toEqual([]);
     await expect(ok(I.getStockBalance, request)).resolves.toEqual({ ...fields, onHand: null });
     await expect(ok(I.getAvailableQuantity, request)).resolves.toEqual({ ...fields, onHand: null, available: null });
     await post("receipt", maxQuantity);
     await expect(ok(I.getStockBalance, request)).resolves.toEqual({ ...fields, onHand: maxQuantity });
     await expect(ok(I.getAvailableQuantity, request)).resolves.toEqual({ ...fields, onHand: maxQuantity, available: maxQuantity });
     const balances = [{ ...request, warehouseId, onHand: maxQuantity }];
+    await expect(ok(I.listStockBalances, {})).resolves.toEqual(balances);
     await expect(ok(I.getStockItemStock, { itemId })).resolves.toEqual({ itemId, baseUnitId, onHand: maxQuantity, balances });
     await expect(ok(I.getWarehouseStock, { warehouseId })).resolves.toEqual({ warehouseId, items: [{ itemId, onHand: maxQuantity, balances }] });
     const issue = await post("issue", maxQuantity);
     await expect(ok(I.getStockBalance, request)).resolves.toEqual({ ...fields, onHand: "0.000" });
+    await expect(ok(I.listStockBalances, {})).resolves.toEqual([{ ...request, warehouseId, onHand: "0.000" }]);
     await expect(ok(I.getAvailableQuantity, request)).resolves.toEqual({ ...fields, onHand: "0.000", available: "0.000" });
     const history = await ok<InventoryHistoryResult>(I.getInventoryHistory, request);
     expect(history.movements.map(({ delta }) => delta)).toEqual(["-" + maxQuantity, maxQuantity]);
@@ -238,6 +438,7 @@ describe("Inventory queries through application IPC", () => {
       await denied(I.getStockBalance, input, "VALIDATION_ERROR");
     }
     await denied(I.getStockItemStock, { itemId, warehouseId }, "VALIDATION_ERROR");
+    await denied(I.listStockBalances, { actor: "fake-admin" }, "VALIDATION_ERROR");
     await denied(I.getWarehouseStock, { warehouseId: 123 }, "VALIDATION_ERROR");
     await denied(I.getAvailableQuantity, { itemId }, "VALIDATION_ERROR");
     await denied(I.verifyBalanceConsistency, { itemId }, "VALIDATION_ERROR");
@@ -252,6 +453,7 @@ describe("Inventory queries through application IPC", () => {
 
   it("uses the live read grant and rejects stale windows, foreign frames and forged actors", async () => {
     const requests = [
+      [I.listStockBalances, {}],
       [I.getStockBalance, balanceRequest()],
       [I.getStockItemStock, { itemId }],
       [I.getWarehouseStock, { warehouseId }],
@@ -285,12 +487,16 @@ describe("Inventory queries through application IPC", () => {
 
   it("filters and bounds history with an exclusive cursor beyond the safe JavaScript integer range", async () => {
     const document = "history-fixture";
-    db.prepare("INSERT INTO documents(id,kind,state,lines) VALUES(?,'receipt','draft','[]')").run(document);
+    db.prepare("INSERT INTO documents(id,kind,state) VALUES(?,'receipt','draft')").run(document);
+    const line = db.prepare("INSERT INTO document_lines(document,ordinal,item,source,quantity) VALUES(?,?,?,?,'0.001')");
     const insert = db.prepare("INSERT INTO movements(id,document,line,item,location,delta,snapshot) VALUES(?,?,?,?,?,1,'{}')");
     db.transaction(() => {
       for (let index = 0; index < 205; index++) {
+        line.run(document, index, itemId, locationId);
         insert.run(maxInteger - BigInt(index + 2), document, index, itemId, locationId);
       }
+      line.run(document, 205, otherItemId, locationId);
+      line.run(document, 206, itemId, otherLocationId);
       insert.run(maxInteger - 1n, document, 205, otherItemId, locationId);
       insert.run(maxInteger, document, 206, itemId, otherLocationId);
     })();

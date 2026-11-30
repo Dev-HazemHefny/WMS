@@ -1,5 +1,6 @@
 import { CURRENT_SCHEMA_VERSION, runMigrations, verifyDatabase } from "./database/migrations";
 import Database from "better-sqlite3";
+import { ensureChildDirectory, mediaKey, requireDirectory, requireMediaFile, requireRegularFile } from "../../src/platform/local-files";
 import { randomUUID, createHash } from "node:crypto";
 import {
   openSync, readSync, closeSync, copyFileSync,
@@ -13,7 +14,7 @@ import {
   mkdtempSync,
   rmSync,
 } from "node:fs";
-import { join, dirname } from "node:path";
+import { join } from "node:path";
 const filename = "warehouse.sqlite";
 function checksum(path:string){
  const hash=createHash("sha256"),buffer=Buffer.alloc(256*1024),fd=openSync(path,"r");
@@ -29,48 +30,58 @@ function images(db: Database.Database) {
     .pluck()
     .all() as string[];
 }
-function mediaPath(dir: string, key: string) {
-  if (!/^(products|brands)\/[\p{L}\p{N}_. -]+\.(png|jpe?g|webp)$/iu.test(key))
-    throw Error("Invalid media path");
-  const parts = key.split("/");
-  const media = join(dir, "media");
-  for (const p of [dir, media, join(media, parts[0]), join(media, key)])
-    if (existsSync(p) && lstatSync(p).isSymbolicLink())
-      throw Error("Invalid backup link");
-  return join(media, key);
-}
 function verifyDb(db: Database.Database) {
   return verifyDatabase(db);
 }
 function copyMedia(from: string, to: string, key: string) {
-  const dest = mediaPath(to, key);
-  const source = mediaPath(from, key);
+  const source = requireMediaFile(join(from, "media"), key);
+  const [folder, name] = mediaKey(key);
+  const dest = join(ensureChildDirectory(ensureChildDirectory(to, "media"), folder), name);
   const expected = checksum(source);
-  mkdirSync(dirname(dest), { recursive: true });
   copyFileSync(source, dest);
   const actual = checksum(dest);
   if (actual !== expected) throw new Error("Media copy failed: " + key);
   return actual;
 }
-export function snapshot(db: Database.Database, live: string, parent: string) {
-  mkdirSync(parent, { recursive: true });
-  const dest = join(parent, "wms-" + randomUUID());
-  mkdirSync(dest);
+function writeSnapshot(db: Database.Database, live: string, dest: string) {
   const path = join(dest, filename);
   db.prepare("VACUUM INTO ?").run(path);
   const copy = new Database(path, { readonly: true });
   try {
     const schema = verifyDb(copy);
-    const files: Record<string, string> = {};
+    const files: Record<string, string> = Object.create(null);
     for (const key of images(copy)) files[key] = copyMedia(live, dest, key);
     writeFileSync(
       join(dest, "manifest.json"),
       JSON.stringify({ format: 1, schema, database: checksum(path), files }),
+      { flag: "wx", flush: true },
     );
   } finally {
     copy.close();
   }
-  return dest;
+}
+
+export function snapshot(db: Database.Database, live: string, parent: string, record?: (path: string) => void): string {
+  mkdirSync(parent, { recursive: true });
+  requireDirectory(parent);
+  const staging = mkdtempSync(join(parent, ".wms-staging-"));
+  const dest = join(parent, "wms-" + randomUUID());
+  let published = false;
+  const publish = () => {
+    record?.(dest);
+    renameSync(staging, dest);
+    published = true;
+  };
+  try {
+    writeSnapshot(db, live, staging);
+    verifyRestorableSnapshot(staging, parent);
+    if (record) db.transaction(publish)();
+    else publish();
+    return dest;
+  } catch (error) {
+    rmSync(published ? dest : staging, { recursive: true, force: true });
+    throw error;
+  }
 }
 export function activeDirectory(root: string) {
   const pointer = join(root, "active-dataset");
@@ -84,17 +95,19 @@ export function activeDirectory(root: string) {
 }
 /** Copy and reopen a backup without running migrations on the verification copy. */
 function copyVerifiedBackup(source: string, dest: string): void {
-  const manifest = JSON.parse(
-    readFileSync(join(source, "manifest.json"), "utf8"),
-  );
+  requireDirectory(source);
+  const manifestPath = join(source, "manifest.json");
+  const sourceDatabase = join(source, filename);
+  requireRegularFile(manifestPath);
+  requireRegularFile(sourceDatabase);
+  const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
   if (
-    manifest.format !== 1 ||
-    checksum(join(source, filename)) !== manifest.database
+    manifest?.format !== 1 || !manifest.files || typeof manifest.files !== "object" ||
+    checksum(sourceDatabase) !== manifest.database
   )
     throw Error("Invalid backup checksum");
-  mkdirSync(dest, { recursive: true });
   const path = join(dest, filename);
-  copyFileSync(join(source, filename), path);
+  copyFileSync(sourceDatabase, path);
   if (checksum(path) !== manifest.database) throw Error("Database copy failed");
   const db = new Database(path, { readonly: true });
   try {
@@ -119,24 +132,33 @@ export function verifyRestorableSnapshot(source: string, verificationParent: str
 }
 
 export function createVerifiedSnapshot(db: Database.Database, live: string, parent: string): string {
-  const backup = snapshot(db, live, parent);
-  verifyRestorableSnapshot(backup, parent);
-  return backup;
+  return snapshot(db, live, parent);
 }
 
-export function stageRestore(source: string, root: string) {
+export function stageRestore(source: string, root: string, finish?: (id: string) => void) {
+  requireDirectory(root);
   const id = "dataset-" + randomUUID();
   const dest = join(root, id);
-  copyVerifiedBackup(source, dest);
-  const db = new Database(join(dest, filename));
+  const staging = mkdtempSync(join(root, ".restore-staging-"));
+  let published = false;
   try {
-    db.pragma("foreign_keys=ON");
-    runMigrations(db, CURRENT_SCHEMA_VERSION, {
-      beforeUpgrade: () => { createVerifiedSnapshot(db, dest, join(dest, "backups")); },
-    });
-    verifyDb(db);
-  } finally { db.close(); }
-  return id;
+    copyVerifiedBackup(source, staging);
+    const db = new Database(join(staging, filename));
+    try {
+      db.pragma("foreign_keys=ON");
+      runMigrations(db, CURRENT_SCHEMA_VERSION, {
+        beforeUpgrade: () => { createVerifiedSnapshot(db, staging, join(staging, "backups")); },
+      });
+      verifyDb(db);
+    } finally { db.close(); }
+    renameSync(staging, dest);
+    published = true;
+    finish?.(id);
+    return id;
+  } catch (error) {
+    rmSync(published ? dest : staging, { recursive: true, force: true });
+    throw error;
+  }
 }
 export function confirmStartup(root: string) {
   const marker = join(root, "restore-pending");
@@ -157,12 +179,25 @@ export function rollbackRestore(root: string) {
 }
 export function activate(root: string, id: string) {
   const pointer = join(root, "active-dataset");
-  writeFileSync(
-    join(root, "restore-pending"),
-    existsSync(pointer) ? readFileSync(pointer) : "",
-    { flush: true },
-  );
+  const marker = join(root, "restore-pending");
   const temp = join(root, "active-" + randomUUID());
-  writeFileSync(temp, id, { flush: true });
-  renameSync(temp, join(root, "active-dataset"));
+  const pending = temp + ".pending";
+  let marked = false;
+  try {
+    if (lstatSync(marker, { throwIfNoEntry: false })) throw Error("Restore already pending");
+    writeFileSync(temp, id, { flag: "wx", flush: true });
+    const previous = existsSync(pointer) ? readFileSync(pointer) : "";
+    writeFileSync(pending, previous, { flag: "wx", flush: true });
+    renameSync(pending, marker);
+    marked = true;
+    renameSync(temp, pointer);
+  } catch (error) {
+    try {
+      if (marked) unlinkSync(marker);
+    } finally {
+      rmSync(temp, { force: true });
+      rmSync(pending, { force: true });
+    }
+    throw error;
+  }
 }

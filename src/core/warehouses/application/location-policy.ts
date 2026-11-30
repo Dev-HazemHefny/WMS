@@ -1,7 +1,7 @@
 import type { BranchRepository, LocationRepository, WarehouseRepository } from "../domain/repositories";
 import type { Branch, ResolvedLocation, StorageLocation, Warehouse } from "../domain/entities";
 import type { WarehouseLocationPolicy } from "../public";
-import { assertLocationUsable, countLocationIds, createLocationPathResolver, locationPath } from "../domain/rules";
+import { assertLocationPathUsable, assertLocationUsable as assertStockableLocation, countLocationIds, createLocationPathResolver } from "../domain/rules";
 import { fail } from "./context";
 
 /** Internal validation port. Authorization belongs to the invoking use case. */
@@ -22,15 +22,29 @@ export function createWarehouseLocationPolicy(repositories: {
       effectiveActive: branch.status === "active" && warehouse.status === "active" && path.every(row => row.status === "active"),
     };
   }
-  function resolveLocationContext(id: string) {
-    const location = locations.findById(id) ?? fail("LOCATION_NOT_FOUND", "الموقع غير موجود");
-    const warehouse = requireWarehouse(location.warehouseId);
+  function loadWarehouseScope(id: string) {
+    const warehouse = requireWarehouse(id);
     const branch = branchOf(warehouse);
-    const definitions = locations.listByWarehouse(warehouse.id);
+    const definitions = locations.listByWarehouse(id);
+    return { warehouse, branch, definitions, pathTo: createLocationPathResolver(definitions) };
+  }
+  function resolveLocationContext(id: string, scopes?: Map<string, ReturnType<typeof loadWarehouseScope>>) {
+    const location = locations.findById(id) ?? fail("LOCATION_NOT_FOUND", "الموقع غير موجود");
+    let scope = scopes?.get(location.warehouseId);
+    if (!scope) {
+      scope = loadWarehouseScope(location.warehouseId);
+      scopes?.set(location.warehouseId, scope);
+    }
+    const { warehouse, branch, definitions, pathTo } = scope;
     // Validate stored ancestry before applying operational eligibility rules.
-    const path = locationPath(id, definitions);
+    const path = pathTo(id);
     return { location, warehouse, branch, definitions, path };
   }
+  const assertLocationUsable: WarehouseLocationPolicy["assertLocationUsable"] = id => {
+    const { location, warehouse, branch, definitions } = resolveLocationContext(id);
+    assertStockableLocation(location, warehouse, branch, definitions);
+    return { location, warehouse };
+  };
   return {
     resolveLocation(id) {
       const { location, warehouse, branch, path } = resolveLocationContext(id);
@@ -40,9 +54,18 @@ export function createWarehouseLocationPolicy(repositories: {
       const warehouse = requireWarehouse(warehouseId);
       return locations.listByWarehouse(warehouse.id).filter(location => location.isStockable).map(location => location.id);
     },
-    assertLocationUsable(id) {
-      const { location, warehouse, branch, definitions } = resolveLocationContext(id);
-      assertLocationUsable(location, warehouse, branch, definitions);
+    assertLocationUsable,
+    forStockTransaction() {
+      // A host can decorate the gateway with its own operation policy.
+      if (this.assertLocationUsable !== assertLocationUsable) return this;
+      const scopes = new Map<string, ReturnType<typeof loadWarehouseScope>>();
+      return {
+        assertLocationUsable(id) {
+          const { location, warehouse, branch, path } = resolveLocationContext(id, scopes);
+          assertLocationPathUsable(location, warehouse, branch, path);
+          return { location, warehouse };
+        },
+      };
     },
     countLocationIds(id) {
       const { location, warehouse, branch, definitions } = resolveLocationContext(id);

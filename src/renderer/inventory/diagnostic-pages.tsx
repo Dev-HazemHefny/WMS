@@ -5,13 +5,14 @@ import type { InventoryDirectory } from "./directory";
 import { useInventoryRequest } from "./request";
 import { inventoryLink, useInventoryFilters, ItemChoice, LocationChoice, LocationLink, Quantity, RequestView } from "./shared";
 import { Button, DataTable, EmptyState, FilterBar, Notice, PageTitle } from "../ui";
+import { documentTypes, operationLink } from "./operation-details";
 
 const HISTORY_PAGE_SIZE = 50;
 
 export function InventoryHistory() {
   const { directory, itemId, locationId, update } = useInventoryFilters();
   const validItem = !itemId || stockItemSchema.safeParse({ itemId }).success;
-  const validLocation = !locationId || directory.locations.get(locationId)?.isStockable;
+  const validLocation = !locationId || directory.locations.has(locationId);
   return <>
     <PageTitle title="سجل حركات المخزون" description="راجع حركات الصنف من الأحدث إلى الأقدم." />
     <FilterBar wide>
@@ -36,7 +37,7 @@ function HistoryResults({ directory, itemId, locationId }: {
   const beforeMovementId = cursors[cursors.length - 1];
   const request = useInventoryRequest(JSON.stringify([itemId, locationId, beforeMovementId]), () => (
     window.warehouse.inventory.getInventoryHistory({
-      itemId, limit: HISTORY_PAGE_SIZE,
+      itemId, limit: HISTORY_PAGE_SIZE, includeDocument: true,
       ...(locationId ? { locationId } : {}),
       ...(beforeMovementId === undefined ? {} : { beforeMovementId }),
     })
@@ -48,9 +49,16 @@ function HistoryResults({ directory, itemId, locationId }: {
       empty="لا توجد حركات مخزون ضمن هذا النطاق."
       columns={[
         { key: "movement", header: "معرّف الحركة", render: row => <bdi>{row.movementId}</bdi> },
-        { key: "document", header: "معرّف مستند المخزون", render: row => <bdi>{row.documentId}</bdi> },
+        { key: "document", header: "مستند المخزون", render: row => <>
+          <Link className="table-link" to={operationLink("document", row.documentId)}><bdi>{row.documentId}</bdi></Link>
+          {row.documentType && <small className="inventory-row-secondary">{documentTypes[row.documentType]}</small>}
+        </> },
+        { key: "item", header: "الصنف", render: row => directory.items.get(row.itemId)?.name ?? <bdi>{row.itemId}</bdi> },
         { key: "location", header: "الموقع", render: row => <LocationLink directory={directory} row={row} /> },
+        { key: "warehouse", header: "المخزن", render: row => directory.warehouses.get(directory.locations.get(row.locationId)?.warehouseId ?? "")?.name ?? "غير متوفر" },
+        { key: "direction", header: "الاتجاه", render: row => row.delta.startsWith("-") ? "خروج" : "دخول" },
         { key: "delta", header: "التغيّر بالوحدة الأساسية", render: row => <Quantity value={row.delta} signed /> },
+        { key: "actor", header: "وقت الاعتماد والمنفّذ", render: row => row.posted ? <><bdi>{row.posted.at}</bdi><small className="inventory-row-secondary"><bdi>{row.posted.actorId}</bdi></small></> : "غير متوفر" },
       ]} />}</RequestView>
     <nav className="pagination" aria-label="صفحات سجل الحركات">
       <span>

@@ -46,18 +46,28 @@ it("authenticates a reopened legacy account without rewriting its digest or norm
   await expect(identity.login(1, "legacy", password.trim(), false)).rejects.toMatchObject({ code: "INVALID_LOGIN" });
   await identity.login(1, "legacy", password, false);
   expect(identity.actor(1)).toBe("legacy-id");
-  expect(identity.capabilities(1)).toEqual({ authenticated: true, permissions: ["read", "warehouse", "warehouse.reparent"] });
+  expect(identity.capabilities(1)).toEqual({ authenticated: true, permissions: ["count", "draft", "post", "read", "reverse", "warehouse", "warehouse.reparent"] });
   for (const action of ["read", "draft", "post", "reverse", "count"]) identity.authorize("legacy-id", action);
   expect(() => identity.authorize("legacy-id", "manage-users")).toThrow(expect.objectContaining({ code: "FORBIDDEN" }));
   expect(rows()).toMatchObject({ operators: [{ id: "legacy-id", digest }], audit: [] });
 });
 
-it("checks whether an attempt is current before comparing a malformed stored digest", async () => {
-  db.prepare("INSERT INTO operators VALUES(?,?,?)").run("legacy-id", "Legacy", "s1:legacy:00");
+it.each([
+  "s1:legacy:00",
+  digest.replace("s1:", "s2:"),
+  digest.replace(/.$/, "z"),
+  digest + ":extra",
+  Buffer.from(digest),
+])("handles malformed stored digest %s as invalid credentials", async malformed => {
+  db.prepare("INSERT INTO operators VALUES(?,?,?)").run("legacy-id", "Legacy", malformed);
+  const before = rows();
   const stale = identity.login(1, "legacy", password, false);
   identity.end(1);
   await expect(stale).rejects.toMatchObject({ code: "SESSION_CHANGED" });
-  await expect(identity.login(1, "legacy", password, false)).rejects.toMatchObject({ code: "ERR_CRYPTO_TIMING_SAFE_EQUAL_LENGTH" });
+  await expect(identity.login(1, "legacy", password, false)).rejects.toMatchObject({ code: "INVALID_LOGIN" });
+  await expect(identity.login(1, "missing", password, false)).rejects.toMatchObject({ code: "INVALID_LOGIN" });
+  expect(rows()).toEqual(before);
+  expect(identity.capabilities(1)).toEqual({ authenticated: false, permissions: [] });
 });
 
 it("persists setup and an operator with deduplicated roles in insertion order and one audit row", async () => {

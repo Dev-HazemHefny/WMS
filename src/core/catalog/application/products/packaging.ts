@@ -1,3 +1,4 @@
+import { assertNoActiveCountUsage } from "../active-count-usage";
 import { ConversionFactor } from "../../../../shared/catalog/conversion";
 import type {
   AddPackagingInput,
@@ -10,16 +11,11 @@ import type {
   UpdatePackagingInput
 } from "../../../../shared/catalog/types";
 import { DomainError } from "../../domain/errors";
-import {
-  assertCanDeleteReferenced,
-  assertCompatibleUnitDimensions,
-  assertFactorPolicy,
-  assertNotBaseUnit
-} from "../../domain/product-rules";
+import { assertCanDeleteReferenced } from "../../domain/product-rules";
 import type { ProductContext } from "./context";
 
 export function createPackagingUseCases(ctx: ProductContext) {
-  const { deps, requireProduct, requireVariant, requireActiveUnit, insertPackaging } = ctx;
+  const { deps, requireProduct, requireVariant, validatePackagingConversion, insertPackaging } = ctx;
 
   function view(pack: PackagingUnit): PackagingView {
     const unit = deps.units.findById(pack.unitId);
@@ -52,28 +48,27 @@ export function createPackagingUseCases(ctx: ProductContext) {
       ));
     },
     updatePackaging(input: UpdatePackagingInput): PackagingView {
-      const current = deps.packaging.findById(input.id);
-      if (!current) throw new DomainError("PACKAGING_NOT_FOUND", "وحدة التعبئة غير موجودة");
-      const owner = resolveOwner(current.ownerType, current.ownerId);
-      const packagingUnit = requireActiveUnit(input.unitId);
-      const baseUnit = requireActiveUnit(owner.baseUnitId);
-      assertCompatibleUnitDimensions(baseUnit.dimension, packagingUnit.dimension);
-      assertNotBaseUnit(owner.baseUnitId, input.unitId);
-      const duplicate = deps.packaging.findByOwnerAndUnit(current.ownerType, current.ownerId, input.unitId);
-      if (duplicate && duplicate.id !== current.id) {
-        throw new DomainError("DUPLICATE_PACKAGING", "وحدة التعبئة هذه مضافة بالفعل");
-      }
-      const factor = ConversionFactor.parse(input.conversionFactor);
-      assertFactorPolicy(owner.product.allowDecimalQuantity, factor);
-      const updated: PackagingUnit = {
-        ...current,
-        unitId: input.unitId,
-        numerator: factor.numerator,
-        denominator: factor.denominator,
-        updatedAt: deps.clock.nowIso()
-      };
-      deps.packaging.update(updated);
-      return view(updated);
+      return deps.uow.run(() => {
+        const current = deps.packaging.findById(input.id);
+        if (!current) throw new DomainError("PACKAGING_NOT_FOUND", "وحدة التعبئة غير موجودة");
+        const owner = resolveOwner(current.ownerType, current.ownerId);
+        const factor = validatePackagingConversion(
+          current.ownerType, current.ownerId, input.unitId, owner.baseUnitId,
+          input.conversionFactor, owner.product.allowDecimalQuantity, current.id
+        );
+        if (input.unitId !== current.unitId || factor.numerator !== current.numerator || factor.denominator !== current.denominator) {
+          assertNoActiveCountUsage(deps.countUsage, "packaging", current.id);
+        }
+        const updated: PackagingUnit = {
+          ...current,
+          unitId: input.unitId,
+          numerator: factor.numerator,
+          denominator: factor.denominator,
+          updatedAt: deps.clock.nowIso()
+        };
+        deps.packaging.update(updated);
+        return view(updated);
+      });
     },
     activatePackaging({ id }: IdPayload): PackagingView {
       const current = deps.packaging.findById(id);
@@ -88,21 +83,27 @@ export function createPackagingUseCases(ctx: ProductContext) {
       return view(updated);
     },
     deactivatePackaging({ id }: IdPayload): PackagingView {
-      const current = deps.packaging.findById(id);
-      if (!current) throw new DomainError("PACKAGING_NOT_FOUND", "وحدة التعبئة غير موجودة");
-      if (current.status === "inactive") return view(current);
-      const updated = { ...current, status: "inactive" as const, updatedAt: deps.clock.nowIso() };
-      deps.packaging.update(updated);
-      return view(updated);
+      return deps.uow.run(() => {
+        const current = deps.packaging.findById(id);
+        if (!current) throw new DomainError("PACKAGING_NOT_FOUND", "وحدة التعبئة غير موجودة");
+        if (current.status === "inactive") return view(current);
+        assertNoActiveCountUsage(deps.countUsage, "packaging", id);
+        const updated = { ...current, status: "inactive" as const, updatedAt: deps.clock.nowIso() };
+        deps.packaging.update(updated);
+        return view(updated);
+      });
     },
     deletePackaging({ id }: IdPayload): void {
-      const current = deps.packaging.findById(id);
-      if (!current) throw new DomainError("PACKAGING_NOT_FOUND", "وحدة التعبئة غير موجودة");
-      assertCanDeleteReferenced(
-        deps.packaging.countBarcodeLinks(current.id),
-        "لا يمكن حذف وحدة التعبئة لارتباطها بباركود. يمكنك تعطيلها بدلًا من ذلك."
-      );
-      deps.packaging.delete(current.id);
+      return deps.uow.run(() => {
+        const current = deps.packaging.findById(id);
+        if (!current) throw new DomainError("PACKAGING_NOT_FOUND", "وحدة التعبئة غير موجودة");
+        assertNoActiveCountUsage(deps.countUsage, "packaging", id);
+        assertCanDeleteReferenced(
+          deps.packaging.countBarcodeLinks(current.id),
+          "لا يمكن حذف وحدة التعبئة لارتباطها بباركود. يمكنك تعطيلها بدلًا من ذلك."
+        );
+        deps.packaging.delete(current.id);
+      });
     }
   };
 }

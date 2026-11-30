@@ -3,9 +3,10 @@ const path = require("node:path");
 
 const workspace = fs.realpathSync.native(path.join(__dirname, "../.."));
 const root = path.join(workspace, ".wms-dev");
-const profile = path.join(root, "pre-phase-5");
+const profile = path.join(root, "arabic-factory-demo");
 const toolsDirectory = path.join(root, "pre-phase-5-tools");
 const manifestName = "pre-phase-5-seed.json";
+const dataset = "warehouse-wms-arabic-factory-v1";
 
 function stat(target) {
   return fs.lstatSync(target, { throwIfNoEntry: false });
@@ -25,7 +26,12 @@ function readManifest() {
   const marker = path.join(profile, manifestName);
   assertLocal(marker, "file");
   const manifest = JSON.parse(fs.readFileSync(marker, "utf8"));
-  if (manifest.dataset !== "warehouse-wms-pre-phase-5") throw new Error("Unrecognized demo profile");
+  if (manifest.dataset !== dataset) throw new Error("Unrecognized demo profile");
+  const database = path.join(profile, "warehouse.sqlite");
+  assertLocal(database, "file");
+  for (const suffix of ["-shm", "-wal", "-journal"]) {
+    if (stat(database + suffix)) assertLocal(database + suffix, "file");
+  }
   return manifest;
 }
 
@@ -49,10 +55,10 @@ async function prepareProfile(seed) {
   ensureLocalDirectory(root);
   if (stat(profile)) return { ...readManifest(), existing: true };
 
-  const staging = fs.mkdtempSync(path.join(root, "pre-phase-5-staging-"));
+  const staging = fs.mkdtempSync(path.join(root, "arabic-factory-staging-"));
   try {
     const seedRows = await seed(staging);
-    const manifest = { dataset: "warehouse-wms-pre-phase-5", seedRows };
+    const manifest = { dataset, seedRows };
     fs.writeFileSync(path.join(staging, manifestName), JSON.stringify(manifest, null, 2) + "\n", { flag: "wx" });
     // The target cannot be replaced after another seed publishes its nonempty profile.
     try {

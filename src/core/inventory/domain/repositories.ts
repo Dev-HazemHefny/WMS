@@ -2,6 +2,7 @@ import type { StockBalance } from "./StockBalance";
 import type { StockIdentity } from "./StockIdentity";
 
 export interface InventoryBalanceReader {
+  listBalances(): readonly StockBalance[];
   findByIdentity(identity: StockIdentity): StockBalance | null;
   /** Orders by location ID. */
   findByStockItem(itemId: string): readonly StockBalance[];

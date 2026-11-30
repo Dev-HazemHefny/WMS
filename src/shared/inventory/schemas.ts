@@ -10,10 +10,12 @@ const movementId = z.string().regex(/^(0|-?[1-9]\d{0,18})$/).pipe(
 );
 
 export const stockItemSchema = z.object({ itemId }).strict();
+export const listStockBalancesSchema = z.object({}).strict();
 export const stockBalanceSchema = stockItemSchema.extend({ locationId: id });
 export const warehouseStockSchema = z.object({ warehouseId: id }).strict();
 export const inventoryHistorySchema = stockItemSchema.extend({
   locationId: id.optional(),
   limit: z.number().int().min(1).max(200).default(100),
   beforeMovementId: movementId.optional(),
+  includeDocument: z.boolean().optional(),
 });

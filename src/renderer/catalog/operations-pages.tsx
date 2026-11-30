@@ -1,13 +1,10 @@
-import { useEffect, useMemo, useState } from "react";
+import { useKeyedRequest } from "../shared/hooks/use-keyed-request";
+import { useMemo, useState } from "react";
 import type { FormEvent } from "react";
 import type {
-  BarcodeLabel,
   BarcodeView,
   PackagingListItem,
-  Page,
-  ProductLookup,
   RecordStatus,
-  Unit,
   VariantListItem,
   VariantView
 } from "../../shared/catalog/types";
@@ -29,36 +26,30 @@ import {
 import { attributesText, parseAttributes } from "../shared/attributes";
 
 export function VariantsPage() {
-  const [page, setPage] = useState<Page<VariantListItem> | null>(null);
-  const [products, setProducts] = useState<ProductLookup[]>([]);
-  const [units, setUnits] = useState<Unit[]>([]);
   const [search, setSearch] = useState("");
   const [status, setStatus] = useState<"all" | RecordStatus>("all");
   const [currentPage, setCurrentPage] = useState(1);
   const [editing, setEditing] = useState<VariantView | null | false>(false);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
 
-  const load = async () => {
-    setLoading(true);
-    try {
-      const [result, productList, unitList] = await Promise.all([
-        window.warehouse.catalog.variants.list({
-          page: currentPage, pageSize: 20, search: search || null,
-          status: status === "all" ? null : status
-        }),
-        window.warehouse.catalog.products.lookup(),
-        window.warehouse.catalog.units.lookup()
-      ]);
-      setPage(result);
-      setProducts(productList);
-      setUnits(unitList);
-      setError(null);
-    } catch (caught) { setError(errorMessage(caught)); }
-    finally { setLoading(false); }
-  };
-  useEffect(() => { void load(); }, [currentPage, search, status]);
+  const list = useKeyedRequest(JSON.stringify([currentPage, search, status]), async () => {
+    const [result, productList, unitList] = await Promise.all([
+      window.warehouse.catalog.variants.list({
+        page: currentPage, pageSize: 20, search: search || null,
+        status: status === "all" ? null : status
+      }),
+      window.warehouse.catalog.products.lookup(),
+      window.warehouse.catalog.units.lookup()
+    ]);
+    return { page: result, products: productList, units: unitList };
+  });
+  const loading = list.state.status === "loading";
+  const page = list.state.status === "success" ? list.state.data.page : null;
+  const pageForNavigation = page ?? (currentPage > 1 ? list.lastData?.page : undefined);
+  const products = list.lastData?.products ?? [];
+  const units = list.lastData?.units ?? [];
+  const listError = list.state.status === "error" ? errorMessage(list.state.error) : null;
 
   const openNew = () => setEditing({
     id: "", productId: "", sku: "", name: "", baseUnitId: "", baseUnitName: "", baseUnitSymbol: "",
@@ -82,7 +73,8 @@ export function VariantsPage() {
       }
       setEditing(false);
       setSuccess(editing && editing.id ? "تم تحديث المتغير." : "تمت إضافة المتغير.");
-      await load();
+      setError(null);
+      list.retry();
     } catch (caught) { setError(errorMessage(caught)); }
   };
   const openEdit = async (id: string) => {
@@ -94,7 +86,8 @@ export function VariantsPage() {
       if (item.status === "active") await window.warehouse.catalog.variants.deactivate({ id: item.id });
       else await window.warehouse.catalog.variants.activate({ id: item.id });
       setSuccess("تم تحديث حالة المتغير.");
-      await load();
+      setError(null);
+      list.retry();
     } catch (caught) { setError(errorMessage(caught)); }
   };
   const remove = async (item: VariantListItem) => {
@@ -102,7 +95,8 @@ export function VariantsPage() {
     try {
       await window.warehouse.catalog.variants.delete({ id: item.id });
       setSuccess("تم حذف المتغير.");
-      await load();
+      setError(null);
+      list.retry();
     } catch (caught) { setError(errorMessage(caught)); }
   };
   const availableProducts = products.filter((item) => item.productType === "with_variants" && item.status === "active");
@@ -110,7 +104,7 @@ export function VariantsPage() {
   return <section>
     <PageTitle title="متغيرات الأصناف" description="إدارة الأكواد والخصائص المستقلة لكل متغير."
       action={<Button variant="primary" onClick={openNew}>إضافة متغير</Button>} />
-    {error && <Notice kind="error">{error}</Notice>}{success && <Notice kind="success">{success}</Notice>}
+    {(error || listError) && <Notice kind="error">{error || listError}</Notice>}{success && <Notice kind="success">{success}</Notice>}
     <SearchStatusFilter
       search={search}
       onSearch={(value) => { setSearch(value); setCurrentPage(1); }}
@@ -144,7 +138,7 @@ export function VariantsPage() {
         }
       ]}
     />
-    {page && <ListPagination page={page} currentPage={currentPage} onPage={setCurrentPage} />}
+    {pageForNavigation && <ListPagination page={pageForNavigation} currentPage={currentPage} onPage={setCurrentPage} />}
     {editing && <Dialog
       title={editing.id ? "تعديل المتغير" : "إضافة متغير"}
       onClose={() => setEditing(false)}
@@ -166,40 +160,33 @@ export function VariantsPage() {
 }
 
 export function PackagingPage() {
-  const [page, setPage] = useState<Page<PackagingListItem> | null>(null);
-  const [products, setProducts] = useState<ProductLookup[]>([]);
-  const [variants, setVariants] = useState<VariantListItem[]>([]);
-  const [units, setUnits] = useState<Unit[]>([]);
   const [editing, setEditing] = useState<PackagingListItem | null | false>(false);
   const [ownerType, setOwnerType] = useState<"product" | "variant">("product");
   const [search, setSearch] = useState("");
   const [status, setStatus] = useState<"all" | RecordStatus>("all");
   const [currentPage, setCurrentPage] = useState(1);
-  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
 
-  const load = async () => {
-    setLoading(true);
-    try {
-      const [result, productList, variantPage, unitList] = await Promise.all([
-        window.warehouse.catalog.packaging.list({
-          page: currentPage, pageSize: 20, search: search || null,
-          status: status === "all" ? null : status
-        }),
-        window.warehouse.catalog.products.lookup(),
-        window.warehouse.catalog.variants.list({ page: 1, pageSize: 100 }),
-        window.warehouse.catalog.units.lookup()
-      ]);
-      setPage(result);
-      setProducts(productList);
-      setVariants(variantPage.items);
-      setUnits(unitList);
-      setError(null);
-    } catch (caught) { setError(errorMessage(caught)); }
-    finally { setLoading(false); }
-  };
-  useEffect(() => { void load(); }, [currentPage, search, status]);
+  const list = useKeyedRequest(JSON.stringify([currentPage, search, status]), async () => {
+    const [result, productList, variantPage, unitList] = await Promise.all([
+      window.warehouse.catalog.packaging.list({
+        page: currentPage, pageSize: 20, search: search || null,
+        status: status === "all" ? null : status
+      }),
+      window.warehouse.catalog.products.lookup(),
+      window.warehouse.catalog.variants.list({ page: 1, pageSize: 100 }),
+      window.warehouse.catalog.units.lookup()
+    ]);
+    return { page: result, products: productList, variants: variantPage.items, units: unitList };
+  });
+  const loading = list.state.status === "loading";
+  const page = list.state.status === "success" ? list.state.data.page : null;
+  const pageForNavigation = page ?? (currentPage > 1 ? list.lastData?.page : undefined);
+  const products = list.lastData?.products ?? [];
+  const variants = list.lastData?.variants ?? [];
+  const units = list.lastData?.units ?? [];
+  const listError = list.state.status === "error" ? errorMessage(list.state.error) : null;
 
   const save = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -219,7 +206,8 @@ export function PackagingPage() {
       }
       setEditing(false);
       setSuccess(editing && editing.id ? "تم تحديث وحدة التعبئة." : "تمت إضافة وحدة التعبئة.");
-      await load();
+      setError(null);
+      list.retry();
     } catch (caught) { setError(errorMessage(caught)); }
   };
   const toggle = async (item: PackagingListItem) => {
@@ -227,7 +215,8 @@ export function PackagingPage() {
       if (item.status === "active") await window.warehouse.catalog.packaging.deactivate({ id: item.id });
       else await window.warehouse.catalog.packaging.activate({ id: item.id });
       setSuccess("تم تحديث حالة وحدة التعبئة.");
-      await load();
+      setError(null);
+      list.retry();
     } catch (caught) { setError(errorMessage(caught)); }
   };
   const remove = async (item: PackagingListItem) => {
@@ -235,7 +224,8 @@ export function PackagingPage() {
     try {
       await window.warehouse.catalog.packaging.delete({ id: item.id });
       setSuccess("تم حذف وحدة التعبئة.");
-      await load();
+      setError(null);
+      list.retry();
     } catch (caught) { setError(errorMessage(caught)); }
   };
   const owners = ownerType === "product"
@@ -245,7 +235,7 @@ export function PackagingPage() {
   return <section>
     <PageTitle title="وحدات التعبئة" description="تعريف عوامل التحويل الخاصة بكل صنف أو متغير."
       action={<Button variant="primary" onClick={() => { setEditing(null); setOwnerType("product"); }}>إضافة وحدة تعبئة</Button>} />
-    {error && <Notice kind="error">{error}</Notice>}{success && <Notice kind="success">{success}</Notice>}
+    {(error || listError) && <Notice kind="error">{error || listError}</Notice>}{success && <Notice kind="success">{success}</Notice>}
     <SearchStatusFilter
       search={search}
       onSearch={(value) => { setSearch(value); setCurrentPage(1); }}
@@ -277,7 +267,7 @@ export function PackagingPage() {
         }
       ]}
     />
-    {page && <ListPagination page={page} currentPage={currentPage} onPage={setCurrentPage} />}
+    {pageForNavigation && <ListPagination page={pageForNavigation} currentPage={currentPage} onPage={setCurrentPage} />}
     {editing !== false && editing !== null && <Dialog
       title={editing?.id ? "تعديل وحدة التعبئة" : "إضافة وحدة تعبئة"}
       onClose={() => setEditing(false)}
@@ -302,40 +292,33 @@ export function PackagingPage() {
 }
 
 export function BarcodesPage() {
-  const [page, setPage] = useState<Page<BarcodeView> | null>(null);
-  const [products, setProducts] = useState<ProductLookup[]>([]);
-  const [variants, setVariants] = useState<VariantListItem[]>([]);
-  const [packaging, setPackaging] = useState<PackagingListItem[]>([]);
   const [search, setSearch] = useState("");
   const [currentPage, setCurrentPage] = useState(1);
   const [targetType, setTargetType] = useState<"product" | "variant">("product");
   const [targetId, setTargetId] = useState("");
   const [findCode, setFindCode] = useState("");
-  const [lookup, setLookup] = useState<{ barcode: BarcodeView; product: { product: { name: string; sku: string }; variants: VariantView[] } } | null>(null);
-  const [label, setLabel] = useState<BarcodeLabel | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [lookupInput, setLookupInput] = useState<{ code: string; revision: number }>();
+  const [labelRevision, setLabelRevision] = useState<number>();
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
   const [showAdd, setShowAdd] = useState(false);
 
-  const load = async () => {
-    setLoading(true);
-    try {
-      const [result, productList, variantPage, packagingPage] = await Promise.all([
-        window.warehouse.catalog.barcodes.list({ page: currentPage, pageSize: 20, search: search || null }),
-        window.warehouse.catalog.products.lookup(),
-        window.warehouse.catalog.variants.list({ page: 1, pageSize: 100 }),
-        window.warehouse.catalog.packaging.list({ page: 1, pageSize: 100 })
-      ]);
-      setPage(result);
-      setProducts(productList);
-      setVariants(variantPage.items);
-      setPackaging(packagingPage.items);
-      setError(null);
-    } catch (caught) { setError(errorMessage(caught)); }
-    finally { setLoading(false); }
-  };
-  useEffect(() => { void load(); }, [currentPage, search]);
+  const list = useKeyedRequest(JSON.stringify([currentPage, search]), async () => {
+    const [result, productList, variantPage, packagingPage] = await Promise.all([
+      window.warehouse.catalog.barcodes.list({ page: currentPage, pageSize: 20, search: search || null }),
+      window.warehouse.catalog.products.lookup(),
+      window.warehouse.catalog.variants.list({ page: 1, pageSize: 100 }),
+      window.warehouse.catalog.packaging.list({ page: 1, pageSize: 100 })
+    ]);
+    return { page: result, products: productList, variants: variantPage.items, packaging: packagingPage.items };
+  });
+  const loading = list.state.status === "loading";
+  const page = list.state.status === "success" ? list.state.data.page : null;
+  const pageForNavigation = page ?? (currentPage > 1 ? list.lastData?.page : undefined);
+  const products = list.lastData?.products ?? [];
+  const variants = list.lastData?.variants ?? [];
+  const packaging = list.lastData?.packaging ?? [];
+  const listError = list.state.status === "error" ? errorMessage(list.state.error) : null;
 
   const targetOptions = targetType === "product"
     ? products.filter((item) => item.status === "active" && item.productType === "simple").map((item) => ({ id: item.id, label: `${item.name} · ${item.sku}` }))
@@ -355,7 +338,8 @@ export function BarcodesPage() {
       });
       setShowAdd(false);
       setSuccess("تمت إضافة الباركود.");
-      await load();
+      setError(null);
+      list.retry();
     } catch (caught) { setError(errorMessage(caught)); }
   };
   const remove = async (item: BarcodeView) => {
@@ -363,40 +347,39 @@ export function BarcodesPage() {
     try {
       await window.warehouse.catalog.barcodes.delete({ id: item.id });
       setSuccess("تم حذف الباركود.");
-      await load();
+      setError(null);
+      list.retry();
     } catch (caught) { setError(errorMessage(caught)); }
   };
-  const find = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    try {
-      const result = await window.warehouse.catalog.barcodes.find({ code: findCode });
-      setLookup(result);
-      setLabel(null);
-      setError(null);
-    } catch (caught) { setLookup(null); setError(errorMessage(caught)); }
-  };
-  const prepareLabel = async () => {
-    if (!lookup) return;
-    try {
-      setLabel(await window.warehouse.catalog.barcodes.label({ code: lookup.barcode.code }));
-      setError(null);
-    } catch (caught) { setError(errorMessage(caught)); }
-  };
+  function find(code: string) {
+    setLookupInput(current => ({ code, revision: (current?.revision ?? 0) + 1 }));
+  }
+  const lookupRequest = useKeyedRequest(lookupInput ? String(lookupInput.revision) : null,
+    () => window.warehouse.catalog.barcodes.find({ code: lookupInput!.code }));
+  const lookup = lookupRequest.state.status === "success" ? lookupRequest.state.data : null;
+  const labelRequest = useKeyedRequest(lookup && lookupInput?.revision === labelRevision ? String(labelRevision) : null,
+    () => window.warehouse.catalog.barcodes.label({ code: lookup!.barcode.code }));
+  const label = labelRequest.state.status === "success" ? labelRequest.state.data : null;
+  const lookupError = [lookupRequest.state, labelRequest.state].find(state => state.status === "error");
   const lookupVariant = useMemo(() => lookup?.product.variants.find((item) => item.id === lookup.barcode.variantId) ?? null, [lookup]);
 
   return <section>
     <PageTitle title="الباركود" description="إدارة الباركود والبحث عن الصنف المرتبط به."
       action={<Button variant="primary" onClick={() => { setShowAdd(true); setTargetType("product"); setTargetId(""); }}>إضافة باركود</Button>} />
-    {error && <Notice kind="error">{error}</Notice>}{success && <Notice kind="success">{success}</Notice>}
-    <form className="lookup-bar panel" onSubmit={(event) => void find(event)}>
+    {(error || listError) && <Notice kind="error">{error || listError}</Notice>}{success && <Notice kind="success">{success}</Notice>}
+    <form className="lookup-bar panel" onSubmit={event => { event.preventDefault(); find(findCode); }}>
       <label>البحث بالباركود<input value={findCode} dir="ltr" onChange={(event) => setFindCode(event.target.value)} placeholder="امسح الباركود أو اكتبه" /></label>
       <Button type="submit" variant="primary">بحث</Button>
     </form>
+    {lookupError && <Notice kind="error">{errorMessage(lookupError.error)}</Notice>}
     {lookup && <div className="panel lookup-result">
       <div><h3>{lookup.product.product.name}</h3><p>كود الصنف: <b dir="ltr">{lookup.product.product.sku}</b></p>
         {lookupVariant && <p>المتغير: {lookupVariant.name} — {attributesText(lookupVariant.attributes)}</p>}
         <p>الباركود: <b dir="ltr">{lookup.barcode.code}</b></p></div>
-      <div className="row-actions"><Button onClick={() => void prepareLabel()}>تجهيز ملصق</Button>{label && <Button onClick={() => window.print()}>طباعة</Button>}</div>
+      <div className="row-actions"><Button onClick={() => {
+        if (labelRevision === lookupInput?.revision) labelRequest.retry();
+        else setLabelRevision(lookupInput?.revision);
+      }}>تجهيز ملصق</Button>{label && <Button onClick={() => window.print()}>طباعة</Button>}</div>
       {label && <div className="barcode-label"><strong>{label.productName}</strong><span>{label.variantName ?? ""}</span><b dir="ltr">{label.sku}</b><code dir="ltr">{label.code}</code><small>{label.unitLabel}</small></div>}
     </div>}
     <FilterBar>
@@ -423,14 +406,14 @@ export function BarcodesPage() {
           className: "row-actions",
           render: (item) => (
             <>
-              <Button variant="quiet" onClick={() => { setFindCode(item.code); void window.warehouse.catalog.barcodes.find({ code: item.code }).then(setLookup).catch((caught) => setError(errorMessage(caught))); }}>عرض</Button>
+              <Button variant="quiet" onClick={() => { setFindCode(item.code); find(item.code); }}>عرض</Button>
               <Button variant="quiet" onClick={() => void remove(item)}>حذف</Button>
             </>
           )
         }
       ]}
     />
-    {page && <ListPagination page={page} currentPage={currentPage} onPage={setCurrentPage} />}
+    {pageForNavigation && <ListPagination page={pageForNavigation} currentPage={currentPage} onPage={setCurrentPage} />}
     {showAdd && <Dialog title="إضافة باركود" onClose={() => setShowAdd(false)} onSubmit={add} error={error}>
       <label>نوع المالك<select value={targetType} onChange={(event) => { setTargetType(event.target.value as "product" | "variant"); setTargetId(""); }}>
         <option value="product">صنف عادي</option><option value="variant">متغير</option>
@@ -438,7 +421,7 @@ export function BarcodesPage() {
       <label>الصنف أو المتغير<select required value={targetId} onChange={(event) => setTargetId(event.target.value)}>
         <option value="">اختر مالكًا</option>{targetOptions.map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}
       </select></label>
-      <label>قيمة الباركود<input name="code" required dir="ltr" autoFocus /></label>
+      <label>قيمة الباركود<input name="code" required dir="ltr" /></label>
       <label>وحدة التعبئة (اختياري)<select name="packagingUnitId">
         <option value="">الوحدة الأساسية</option>{availablePackaging.map((item) => <option key={item.id} value={item.id}>{item.unitName}</option>)}
       </select></label>

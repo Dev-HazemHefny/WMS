@@ -17,6 +17,9 @@ function Explorer({warehouseId}:{warehouseId:string}) {
   const roots=useResource(()=>api().tree({warehouseId}),[warehouseId]);
   const [children,setChildren]=useState(new Map<string|null,readonly StorageLocationDto[]>()),[expanded,setExpanded]=useState(new Set<string>());
   const [selected,setSelected]=useState<string|null>(null),[treeBusy,setTreeBusy]=useState(false),[treeError,setTreeError]=useState("");
+  const [focused,setFocused]=useState<string|null>(null);
+  const tree=useRef<HTMLDivElement>(null);
+  const controls=useRef(new Map<string,HTMLButtonElement>());
   const [operation,setOperation]=useState<Operation|null>(null),[search,setSearch]=useState(""),[page,setPage]=useState(1);
   const details=useResource(()=>selected?api().get({id:selected}):Promise.resolve(null),[selected]);
   const results=useResource(()=>search.trim()?api().list({warehouseId,search,page,pageSize:10}):Promise.resolve(null),[warehouseId,search,page]);
@@ -24,11 +27,19 @@ function Explorer({warehouseId}:{warehouseId:string}) {
   useEffect(()=>()=>{++epoch.current;},[]);
   useEffect(()=>{if(roots.data){++epoch.current;setChildren(new Map([[null,roots.data]]));setExpanded(new Set());setTreeBusy(false);}},[roots.data]);
   async function toggle(value:StorageLocationDto) {
-    if(expanded.has(value.id)){setExpanded(current=>{const next=new Set(current);next.delete(value.id);return next;});return;}
+    if(expanded.has(value.id)){
+      if(tree.current?.contains(document.activeElement)) controls.current.get(value.id)?.focus();
+      setFocused(value.id);
+      setExpanded(current=>{const next=new Set(current);next.delete(value.id);return next;});
+      return;
+    }
     const request=epoch.current;setTreeBusy(true);setTreeError("");
     try {
       const nested=children.get(value.id)??await api().tree({warehouseId,parentId:value.id});
-      if(request===epoch.current){setChildren(current=>new Map(current).set(value.id,nested));setExpanded(current=>new Set(current).add(value.id));}
+      if(request===epoch.current){
+        setChildren(current=>new Map(current).set(value.id,nested));
+        if(nested.length)setExpanded(current=>new Set(current).add(value.id));
+      }
     }catch(caught){if(request===epoch.current)setTreeError(warehouseError(caught));}
     finally{if(request===epoch.current)setTreeBusy(false);}
   }
@@ -43,7 +54,7 @@ function Explorer({warehouseId}:{warehouseId:string}) {
         if(parentId!==null)open.add(parentId);
         if(request!==epoch.current)return;
       }
-      if(request===epoch.current){setChildren(groups);setExpanded(open);setSelected(id);}
+      if(request===epoch.current){setChildren(groups);setExpanded(open);setSelected(id);setFocused(id);}
     }catch(caught){if(request===epoch.current)setTreeError(warehouseError(caught));}
     finally{if(request===epoch.current)setTreeBusy(false);}
   }
@@ -51,7 +62,8 @@ function Explorer({warehouseId}:{warehouseId:string}) {
   const open=(value:Operation)=>{action.clear();setOperation(value);};
   const current=details.data;
   const rows=visibleLocations(children,expanded);
-  const tabStop=rows.find(row=>row.value.id===selected)?.value.id??rows[0]?.value.id;
+  const tabStop=rows.find(row=>row.value.id===focused)?.value.id
+    ??rows.find(row=>row.value.id===selected)?.value.id??rows[0]?.value.id;
   return <section dir="rtl" className="warehouse-page">
     <nav className="warehouse-breadcrumbs" aria-label="مسار الصفحة"><Link to="/warehouses">المخازن</Link><span> / </span><Link to={`/warehouses/${warehouseId}`}>{warehouse.data?.warehouse.name??"المخزن"}</Link><span> / مواقع التخزين</span></nav>
     <PageTitle title="مواقع التخزين" description="استكشف هيكل المخزن، واختر موقعًا لعرض بياناته وإدارته." action={can("warehouse")&&<Button variant="primary" onClick={()=>open({kind:"create",parent:null})}>إضافة موقع جذري</Button>} />
@@ -62,17 +74,29 @@ function Explorer({warehouseId}:{warehouseId:string}) {
     </>:<EmptyState>لا توجد مواقع تطابق البحث.</EmptyState>}</div>}
     <div className="location-layout">
       <article className="panel location-tree-panel" aria-label="هيكل مواقع التخزين"><div className="section-heading"><h3>هيكل المخزن</h3>{treeBusy&&<span role="status">جارٍ التحميل…</span>}</div>
-        {roots.loading?<LoadingState />:!rows.length?<EmptyState>لا توجد مواقع للعرض.</EmptyState>:<div role="tree" aria-label="مواقع المخزن">{rows.map(({value,depth})=><div key={value.id} role="treeitem" aria-level={depth+1} aria-selected={selected===value.id} aria-expanded={expanded.has(value.id)} className={`location-tree-row${selected===value.id?" selected":""}`} style={{paddingInlineStart:Math.min(depth,8)*14+8}}>
-          <button type="button" className="tree-expander" tabIndex={-1} disabled={treeBusy} aria-label={`${expanded.has(value.id)?"طي":"توسيع"} ${value.name}`} onClick={()=>void toggle(value)}>{expanded.has(value.id)?"−":"+"}</button>
-          <button type="button" data-tree-select={value.id} className="tree-location" tabIndex={tabStop===value.id?0:-1} onClick={()=>setSelected(value.id)} onKeyDown={event=>{
-            if(event.key==="ArrowLeft"&&!expanded.has(value.id)){event.preventDefault();if(!treeBusy)void toggle(value);}
+        {roots.loading?<LoadingState />:!rows.length?<EmptyState>لا توجد مواقع للعرض.</EmptyState>:<div ref={tree} role="tree" aria-label="مواقع المخزن">{rows.map(({value,depth},index)=>{
+          const nested=children.get(value.id);
+          const open=expanded.has(value.id);
+          return <div key={value.id} role="presentation" className={`location-tree-row${selected===value.id?" selected":""}`} style={{paddingInlineStart:Math.min(depth,8)*14+8}}>
+          <button type="button" className="tree-expander" tabIndex={-1} aria-hidden="true" style={{visibility:nested?.length===0?"hidden":undefined}} disabled={treeBusy}
+            aria-label={`${open?"طي":"توسيع"} ${value.name}`} onMouseDown={event=>event.preventDefault()} onClick={()=>void toggle(value)}>{open?"−":"+"}</button>
+          <button type="button" role="treeitem" aria-level={depth+1} aria-selected={selected===value.id}
+            aria-expanded={nested?.length?open:undefined} data-tree-select={value.id} className="tree-location"
+            ref={node=>{if(node)controls.current.set(value.id,node);else controls.current.delete(value.id);}}
+            tabIndex={tabStop===value.id?0:-1} onFocus={()=>setFocused(value.id)} onClick={()=>setSelected(value.id)} onKeyDown={event=>{
+            if(event.key==="ArrowLeft"&&!open&&nested?.length!==0){event.preventDefault();if(!treeBusy)void toggle(value);}
             if(event.key==="ArrowRight"&&expanded.has(value.id)){event.preventDefault();void toggle(value);}
             if(["ArrowDown","ArrowUp","Home","End"].includes(event.key)){
-              event.preventDefault();const controls=Array.from(event.currentTarget.closest('[role="tree"]')!.querySelectorAll<HTMLButtonElement>('[data-tree-select]'));const index=controls.indexOf(event.currentTarget);
-              controls[event.key==="Home"?0:event.key==="End"?controls.length-1:Math.max(0,Math.min(controls.length-1,index+(event.key==="ArrowDown"?1:-1)))]?.focus();
+              event.preventDefault();
+              const next=event.key==="Home"?0:event.key==="End"?rows.length-1:index+(event.key==="ArrowDown"?1:-1);
+              const nextRow=rows[next];
+              if(nextRow){
+                setFocused(nextRow.value.id);
+                controls.current.get(nextRow.value.id)?.focus();
+              }
             }
           }}><strong>{value.name}</strong><span className="muted-text">{value.code} · {locationTypes[value.locationType]}</span><span className="location-markers"><span>{value.isStockable?"قابل للتخزين · رصيد مستقل":"تنظيمي"}</span>{value.isDefault&&<span className="default-marker">افتراضي محمي</span>}<StatusBadge status={value.status} /></span>{value.isStockable&&<small className="count-rule">{EXACT_COUNT_NOTICE}</small>}</button>
-        </div>)}</div>}
+        </div>;})}</div>}
         <p className="muted-text">استخدم + و− أو السهمين للتوسيع والطي، والسهمين لأعلى وأسفل للتنقل، وEnter للاختيار.</p>
       </article>
       <article className="panel detail-panel location-details" aria-label="تفاصيل الموقع">

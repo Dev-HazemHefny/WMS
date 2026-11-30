@@ -27,7 +27,7 @@ function draft(kind:"receipt"|"issue"|"transfer",quantity:string){
 }
 const post=(document:string,version=1)=>cmd({op:"post",document,version,command:"post/"+document});
 function businessState(){
-  return Object.fromEntries(["documents","document_items","movements","balances","audit","receipts","count_locks","reviewed_counts"].map(table=>[table,db.prepare("SELECT * FROM "+table+" ORDER BY rowid").safeIntegers().all()]));
+  return Object.fromEntries(["documents","document_lines","count_sessions","count_lines","count_expected","movements","balances","audit","receipts","count_locks","reviewed_counts"].map(table=>[table,db.prepare("SELECT * FROM "+table+" ORDER BY rowid").safeIntegers().all()]));
 }
 beforeEach(async()=>{
   root=mkdtempSync(join(tmpdir(),"wms-p0-"));
@@ -84,6 +84,11 @@ it("preserves the whole transaction on a late failure and reverses a cross-wareh
   expect(cmd({op:"balances"}).rows).toEqual(expect.arrayContaining([{item,location:a,thousandths:"7000"},{item,location:b,thousandths:"3000"}]));
   const original=db.prepare("SELECT * FROM movements WHERE document=? ORDER BY id").all(transfer);
   const reverse=()=>cmd({op:"reverse",document:transfer,command:"undo"});
+  const beforeReverse=businessState();
+  db.exec("CREATE TEMP TRIGGER fail_reverse_receipt BEFORE INSERT ON receipts BEGIN SELECT RAISE(ABORT,'injected reversal failure'); END;");
+  expect(reverse).toThrow("injected reversal failure");
+  expect(businessState()).toEqual(beforeReverse);
+  db.exec("DROP TRIGGER fail_reverse_receipt");
   const reversal=reverse();const saved=businessState();expect(reverse()).toEqual(reversal);
   expect(()=>cmd({op:"reverse",document:transfer,command:"undo-again"})).toThrow("INVALID_REVERSAL");
   expect(()=>db.prepare("UPDATE movements SET delta=1 WHERE document=?").run(transfer)).toThrow();

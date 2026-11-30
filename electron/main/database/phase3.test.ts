@@ -28,6 +28,16 @@ function state(tables: readonly string[]) {
   return Object.fromEntries(tables.map(table => [table, db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).safeIntegers().all()]));
 }
 const inventoryTables = ["stock_items", "documents", "document_items", "movements", "balances", "count_locks", "count_expected", "reviewed_counts", "receipts", "audit"];
+function preservedInventory(connection: Database.Database) {
+  return Object.fromEntries(inventoryTables.map(table => {
+    const sql = table === "documents"
+      ? "SELECT id,kind,state,version,lines,original FROM inventory_documents ORDER BY display_order"
+      : table === "document_items"
+        ? "SELECT document,item FROM (SELECT document,item FROM document_lines UNION SELECT document,item FROM count_lines) ORDER BY document,item"
+        : `SELECT * FROM ${table} ORDER BY rowid`;
+    return [table, connection.prepare(sql).safeIntegers().all()];
+  }));
+}
 function upgrade() {
   runMigrations(db, 7, {
     beforeUpgrade: () => { createVerifiedSnapshot(db, root, join(root, "backups")); },
@@ -115,11 +125,13 @@ it("upgrades populated WAL data without changing IDs, stock, history, counts or 
   expect(manifest.schema).toBe(6);
   expect(manifest.files).toEqual({"products/test.png":digest(join(root,"media/products/test.png")),"brands/test.png":digest(join(root,"media/brands/test.png"))});
   verifyRestorableSnapshot(paths[0], join(root,"verify-again"));
-  const beforeReopen = state(["branches","warehouses","locations",...inventoryTables]);
+  const beforeReopen = state(["branches","warehouses","locations"]);
   db.close();
   db = initializeDatabase(root);
-  expect(state(["branches","warehouses","locations",...inventoryTables])).toEqual(beforeReopen);
-  expect(backupDirectories()).toEqual(paths);
+  expect(state(["branches","warehouses","locations"])).toEqual(beforeReopen);
+  expect(preservedInventory(db)).toEqual(inventoryBefore);
+  expect(backupDirectories()).toEqual(expect.arrayContaining(paths));
+  expect(backupDirectories()).toHaveLength(2);
 });
 
 it("requires backup verification even when the runner is called directly", () => {
@@ -161,7 +173,7 @@ it("rolls back a late migration failure and restores the verified pre-upgrade da
   const restored = new Database(join(root,restoredId,"warehouse.sqlite"));
   try {
     expect(verifyDatabase(restored)).toBe(CURRENT_SCHEMA_VERSION);
-    for (const table of inventoryTables) expect(restored.prepare(`SELECT * FROM ${table} ORDER BY rowid`).safeIntegers().all()).toEqual(before[table]);
+    expect(preservedInventory(restored)).toEqual(Object.fromEntries(inventoryTables.map(table => [table, before[table]])));
     expect(readFileSync(join(root,restoredId,"media/products/test.png"))).toEqual(png);
   } finally { restored.close(); }
   expect(digest(join(saved,"warehouse.sqlite"))).toBe(backupHash);
@@ -230,14 +242,17 @@ it("enforces hierarchy, code scopes, default structure and immutable ownership",
 
 it("keeps stock and history unchanged when reparenting and counts exactly one location", () => {
   upgrade();
+  runMigrations(db, CURRENT_SCHEMA_VERSION, {
+    beforeUpgrade: () => { createVerifiedSnapshot(db, root, join(root, "backups")); },
+  });
   const execute = inventory();
   const oldCount = db.prepare("SELECT document FROM count_locks WHERE location='loc-a'").pluck().get() as string;
   execute("actor",{op:"cancel",document:oldCount,version:1});
   insertLocation("new-parent");
   insertLocation("child", "w-a", "loc-a");
-  const before = state(inventoryTables);
+  const before = preservedInventory(db);
   db.prepare("UPDATE locations SET parent_id='new-parent',version=version+1,updated_at=CURRENT_TIMESTAMP WHERE id='loc-a'").run();
-  expect(state(inventoryTables)).toEqual(before);
+  expect(preservedInventory(db)).toEqual(before);
   expect(db.prepare("SELECT id,warehouse FROM locations WHERE id='loc-a'").get()).toEqual({id:"loc-a",warehouse:"w-a"});
   const receipt = execute("actor",{op:"draft",kind:"receipt",lines:[{item,location:"child",quantity:"3"}]}).id!;
   execute("actor",{op:"post",document:receipt,version:1,command:"child-receipt"});
@@ -247,7 +262,7 @@ it("keeps stock and history unchanged when reparenting and counts exactly one lo
   execute("actor",{op:"post",document:extra,version:1,command:"child-extra"});
   expect(db.prepare("SELECT location FROM count_locks").all()).toEqual([{location:"loc-a"}]);
   expect(execute("actor",{op:"reconcile"}).rows).toEqual([]);
-  expect(verifyDatabase(db)).toBe(7);
+  expect(verifyDatabase(db)).toBe(CURRENT_SCHEMA_VERSION);
 });
 
 it("rejects invalid historical relationships before requesting a backup or altering tables", () => {
