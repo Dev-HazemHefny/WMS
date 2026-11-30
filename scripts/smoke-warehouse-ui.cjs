@@ -17,11 +17,13 @@ const steps=[
     const waitForAction=(text,scope)=>wait(()=>{const root=scope();return root && find(text,root)?.matches(":enabled");},text);
     const click=async(text,scope=document)=>{const node=find(text,scope);if(!node||node.disabled)throw Error("Missing/enabled control: "+text);node.click();await new Promise(resolve=>setTimeout(resolve,50));};
     const confirmStock=async(text,scope)=>{
-      await click(text,scope);
+      const action=find(text,scope);
+      if(!action?.matches(":enabled"))throw Error("Missing/enabled control: "+text);
+      action.click();
       const label={"اعتماد":"تأكيد الاعتماد","إلغاء":"تأكيد الإلغاء","عكس المستند":"تأكيد العكس"}[text];
       const dialog=()=>document.querySelector('[role="dialog"]');
-      await wait(()=>dialog()&&find(label,dialog())&&!find(label,dialog()).disabled,label);
-      await click(label,dialog());
+      await waitForAction(label,dialog);
+      find(label,dialog()).click();
     };
     const setControl=(node,value)=>{const prototype=node.tagName==="SELECT"?HTMLSelectElement.prototype:node.tagName==="TEXTAREA"?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;Object.getOwnPropertyDescriptor(prototype,"value").set.call(node,value);node.dispatchEvent(new Event("input",{bubbles:true}));node.dispatchEvent(new Event("change",{bubbles:true}));};
     const fill=async(selector,value,scope=document)=>{const node=scope.querySelector(selector);if(!node)throw Error("Missing input "+selector);setControl(node,value);await new Promise(resolve=>setTimeout(resolve,25));};

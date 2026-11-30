@@ -71,7 +71,7 @@ function visit(file) {
     if (found.isExternalLibraryImport) continue;
     if (
       file.startsWith("src/renderer/") &&
-      /^(electron|src\/core)\//.test(target)
+      /^(electron|src\/(core|platform))\//.test(target)
     )
       throw Error(file + " imports " + target);
     if (file.startsWith("src/core/") && target.startsWith("electron/"))

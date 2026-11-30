@@ -52,12 +52,22 @@ it("authenticates a reopened legacy account without rewriting its digest or norm
   expect(rows()).toMatchObject({ operators: [{ id: "legacy-id", digest }], audit: [] });
 });
 
-it("checks whether an attempt is current before comparing a malformed stored digest", async () => {
-  db.prepare("INSERT INTO operators VALUES(?,?,?)").run("legacy-id", "Legacy", "s1:legacy:00");
+it.each([
+  "s1:legacy:00",
+  digest.replace("s1:", "s2:"),
+  digest.replace(/.$/, "z"),
+  digest + ":extra",
+  Buffer.from(digest),
+])("handles malformed stored digest %s as invalid credentials", async malformed => {
+  db.prepare("INSERT INTO operators VALUES(?,?,?)").run("legacy-id", "Legacy", malformed);
+  const before = rows();
   const stale = identity.login(1, "legacy", password, false);
   identity.end(1);
   await expect(stale).rejects.toMatchObject({ code: "SESSION_CHANGED" });
-  await expect(identity.login(1, "legacy", password, false)).rejects.toMatchObject({ code: "ERR_CRYPTO_TIMING_SAFE_EQUAL_LENGTH" });
+  await expect(identity.login(1, "legacy", password, false)).rejects.toMatchObject({ code: "INVALID_LOGIN" });
+  await expect(identity.login(1, "missing", password, false)).rejects.toMatchObject({ code: "INVALID_LOGIN" });
+  expect(rows()).toEqual(before);
+  expect(identity.capabilities(1)).toEqual({ authenticated: false, permissions: [] });
 });
 
 it("persists setup and an operator with deduplicated roles in insertion order and one audit row", async () => {

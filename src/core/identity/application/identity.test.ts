@@ -13,6 +13,41 @@ const credentials: Credentials = {
   prepareVerification: (value, digest) => afterHash(() => digest === fakeDigest(value)),
 };
 
+it("bounds setup and login across windows, keeps admitted attempts current, and releases slots after failure", async () => {
+  const older = identity.login(windowId, "older", password, true);
+  const newer = identity.login(windowId, "newer", password, true);
+  await expect(identity.login(windowId, "busy", password, false)).rejects.toMatchObject({ code: "IDENTITY_BUSY" });
+  await expect(identity.login(windowId + 1, "busy", password, true)).rejects.toMatchObject({ code: "IDENTITY_BUSY" });
+  expect(pendingHashes).toHaveLength(2);
+  completeHash();
+  await expect(older).rejects.toMatchObject({ code: "SESSION_CHANGED" });
+  completeHash();
+  await newer;
+
+  const failed = identity.login(windowId + 1, "newer", password, false);
+  completeHash(0, new Error("credential operation failed"));
+  await expect(failed).rejects.toThrow("credential operation failed");
+  const retry = identity.login(windowId + 1, "newer", password, false);
+  completeHash();
+  await retry;
+  expect(identity.actor(windowId + 1)).toBe(identity.actor(windowId));
+});
+
+it("shares admission with authorized account creation and keeps canceled work counted until it settles", async () => {
+  const actor = await setup();
+  const create = identity.addOperator(windowId, "operator", password, ["clerk"]);
+  const login = identity.login(windowId + 1, "admin", password, false);
+  identity.end(windowId + 1);
+  await expect(identity.addOperator(windowId, "busy", password, ["clerk"])).rejects.toMatchObject({ code: "IDENTITY_BUSY" });
+  expect(pendingHashes).toHaveLength(2);
+  completeHash(1);
+  await expect(login).rejects.toMatchObject({ code: "SESSION_CHANGED" });
+  completeHash();
+  await create;
+  expect(identity.actor(windowId)).toBe(actor);
+  expect(accountState().operators.map(row => row.name)).toEqual(["admin", "operator"]);
+});
+
 function fakeOperators() {
   const operators: NewOperator[] = [];
   const roles: Array<{ operator: string; role: string }> = [];

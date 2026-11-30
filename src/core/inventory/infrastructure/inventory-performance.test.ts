@@ -1,7 +1,10 @@
-import { cpus, release, totalmem } from "node:os";
+import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { cpus, release, tmpdir, totalmem } from "node:os";
+import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import Database from "better-sqlite3";
 import { runMigrations } from "../../../../electron/main/database/migrations";
+import { snapshot, stageRestore } from "../../../../electron/main/recovery";
 import { createSqliteCatalog } from "../../catalog/infrastructure/create-sqlite-catalog";
 import { createStockCatalog } from "../../catalog/infrastructure/stock-catalog";
 import { createSqliteIdentity } from "../../identity/infrastructure/create-sqlite-identity";
@@ -18,9 +21,12 @@ const benchmark = process.env.WMS_INVENTORY_BENCHMARK === "1" ? it : it.skip;
 const policyRuns = 101;
 const postRuns = 31;
 
-benchmark("measures inventory reports against a bounded synthetic schema-v9 database", () => {
-  const db = new Database(":memory:");
+benchmark.each(["memory", "file-backed WAL"] as const)("measures Inventory diagnostics on a %s schema-v9 database", storage => {
+  const root = storage === "memory" ? null : mkdtempSync(join(tmpdir(), "wms-diagnostics-"));
+  const databasePath = root ? join(root, "warehouse.sqlite") : ":memory:";
+  const db = new Database(databasePath);
   try {
+    if (root) db.pragma("journal_mode = WAL");
     runMigrations(db);
     const catalog = createSqliteCatalog(db, { save: () => "", read: () => null, remove: () => {} });
     const category = catalog.createCategory({ name: "Benchmark", code: "BENCH" }).id;
@@ -85,15 +91,20 @@ benchmark("measures inventory reports against a bounded synthetic schema-v9 data
     const reader = createSqliteBalanceReader(db, scope);
     const ledger = createSqliteInventoryLedger(db);
     const identity = { itemId: hotItem, locationId: hotLocation };
-    const timings: Record<string, { median: number; max: number }> = {};
-    function measure<T>(label: string, read: () => T, runs = 15): T {
+    const timings: Record<string, { median: number; p95: number; max: number }> = {};
+    function measure<T>(label: string, read: () => T, runs = 15, beforeSample?: () => void): T {
       const result = read();
       const samples = Array.from({ length: runs }, () => {
+        beforeSample?.();
         const start = performance.now();
         read();
         return performance.now() - start;
       }).sort((a, b) => a - b);
-      timings[label] = { median: Number(samples[Math.floor(runs / 2)].toFixed(2)), max: Number(samples[runs - 1].toFixed(2)) };
+      timings[label] = {
+        median: Number(samples[Math.floor(runs / 2)].toFixed(2)),
+        p95: Number(samples[Math.ceil(runs * 0.95) - 1].toFixed(2)),
+        max: Number(samples[runs - 1].toFixed(2)),
+      };
       return result;
     }
 
@@ -106,7 +117,7 @@ benchmark("measures inventory reports against a bounded synthetic schema-v9 data
     expect(measure("item history (50)", () => queries.getInventoryHistory({ itemId: hotItem, limit: 50 })).movements).toHaveLength(50);
     expect(measure("location history (50)", () => queries.getInventoryHistory({ ...identity, limit: 50 })).movements).toHaveLength(50);
     expect(measure("exact reconciliation", () => queries.verifyBalanceConsistency(identity)).discrepancies).toEqual([]);
-    expect(measure("legacy full reconciliation", () => ledger.findDiscrepancies(), 5)).toEqual([]);
+    expect(measure("legacy full reconciliation", () => ledger.findDiscrepancies())).toEqual([]);
     const after = process.memoryUsage();
 
     const checkEligibility = () => scope.assertLocationUsable(hotLocation, "receipt");
@@ -115,6 +126,12 @@ benchmark("measures inventory reports against a bounded synthetic schema-v9 data
     expect(measure("location count eligibility", checkCount, policyRuns)).toEqual([hotLocation]);
 
     const execute = createInventory(db, authorize, stockCatalog, scope, () => { throw Error("unexpected repair"); });
+    const balances = measure("legacy balances", () => execute("actor", { op: "balances" }));
+    expect(balances.rows).toHaveLength(items * balancesPerItem);
+    const reportInput = { warehouseId: hotWarehouse };
+    const report = queries.getWarehouseStock(reportInput);
+    expect(measure("warehouse report JSON encoding", () => JSON.stringify(report))).toBe(JSON.stringify(report));
+    expect(measure("legacy balances JSON encoding", () => JSON.stringify(balances))).toBe(JSON.stringify(balances));
     // Prepare a fresh draft for every warm-up, timed sample and query-count check.
     const drafts = Array.from({ length: postRuns + 2 }, () => execute("actor", {
       op: "draft", kind: "receipt", lines: [{ item: hotItem, location: hotLocation, quantity: "1" }],
@@ -143,6 +160,35 @@ benchmark("measures inventory reports against a bounded synthetic schema-v9 data
     expect(drafts).toHaveLength(0);
     expect(queries.getStockBalance(identity).onHand).toBe((25 + postRuns + 2).toFixed(3));
 
+    let recoveryFixture: { databaseBytes: number; mediaBytes: number } | undefined;
+    if (root) {
+      const media = join(root, "media", "brands");
+      mkdirSync(media, { recursive: true });
+      const brand = db.prepare("INSERT INTO brands(id,code,name,image_path,status,created_at,updated_at) VALUES(?,?,?,?,'active','now','now')");
+      const mediaBytes = 1_000_000;
+      const mediaFiles = 32;
+      for (let index = 0; index < mediaFiles; index++) {
+        const name = `benchmark-${index}.png`;
+        writeFileSync(join(media, name), Buffer.alloc(mediaBytes, index));
+        brand.run(String(index), "B" + index, "Benchmark brand " + index, "brands/" + name);
+      }
+      const backups = join(root, "backups");
+      const first = snapshot(db, root, backups);
+      recoveryFixture = { databaseBytes: statSync(join(first, "warehouse.sqlite")).size, mediaBytes: mediaFiles * mediaBytes };
+      const measureRecovery = (label: string, run: () => string) => {
+        let output: string | undefined;
+        measure(label, () => {
+          output = run();
+          return output;
+        }, 5, () => {
+          if (output) rmSync(output, { recursive: true });
+        });
+      };
+      measureRecovery("verified snapshot", () => snapshot(db, root, backups));
+      measureRecovery("staged restore", () => join(root, stageRestore(first, root)));
+      expect(ledger.findDiscrepancies()).toEqual([]);
+    }
+
     const details = (statement: string, ...params: string[]) =>
       db.prepare<string[], { detail: string }>(`EXPLAIN QUERY PLAN ${statement}`).all(...params).map(row => row.detail);
 
@@ -151,7 +197,7 @@ benchmark("measures inventory reports against a bounded synthetic schema-v9 data
         node: process.version, cpu: cpus()[0]?.model, logicalCpus: cpus().length, ramBytes: totalmem() },
       fixture: { items, locations: locations + warehouses, warehouses, balances: items * balancesPerItem,
         movements: (items * balancesPerItem - 1) * regularMovements + hotMovements, hotMovements },
-      timingsMs: timings,
+      storage, recoveryFixture, timingsMs: timings,
       locationPolicy: { iterations: { eligibility: policyRuns, countEligibility: policyRuns, receiptPost: postRuns }, definitionReads },
       memoryBytes: { rssBefore: before.rss, rssAfter: after.rss, heapBefore: before.heapUsed, heapAfter: after.heapUsed },
       plans: {
@@ -166,5 +212,6 @@ benchmark("measures inventory reports against a bounded synthetic schema-v9 data
     }));
   } finally {
     db.close();
+    if (root) rmSync(root, { recursive: true, force: true });
   }
-}, 60000);
+}, 120000);

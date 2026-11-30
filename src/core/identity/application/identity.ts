@@ -6,9 +6,17 @@ function sessionChanged(): AppError {
   return new AppError("انتهت الجلسة", "SESSION_CHANGED");
 }
 
+const MAX_CREDENTIAL_OPERATIONS = 2;
+
 export function createIdentity(operators: OperatorStore, credentials: Credentials, newId: () => string) {
   const sessions = new Map<number, { actor: string }>();
   const attempts = new Map<number, symbol>();
+  let credentialOperations = 0;
+  function admitCredentialWork() {
+    if (credentialOperations >= MAX_CREDENTIAL_OPERATIONS)
+      throw new AppError("توجد عمليات تحقق جارية، أعد المحاولة", "IDENTITY_BUSY");
+    credentialOperations++;
+  }
   function end(window: number) {
     sessions.delete(window);
     attempts.delete(window);
@@ -50,6 +58,7 @@ export function createIdentity(operators: OperatorStore, credentials: Credential
     password: string,
     setup: boolean,
   ) {
+    admitCredentialWork();
     end(window);
     const attempt = Symbol();
     attempts.set(window, attempt);
@@ -74,6 +83,7 @@ export function createIdentity(operators: OperatorStore, credentials: Credential
       }
       sessions.set(window, { actor: id });
     } finally {
+      credentialOperations--;
       if (attempts.get(window) === attempt) attempts.delete(window);
     }
   }
@@ -85,11 +95,16 @@ export function createIdentity(operators: OperatorStore, credentials: Credential
   ) {
     const { actor: admin, revalidate } = guardSession(window);
     authorize(admin, "manage-users");
-    const digest = await credentials.hashPassword(password);
-    revalidate();
-    authorize(admin, "manage-users");
-    const id = newId();
-    operators.createOperator({ id, name, digest }, [...new Set(roles)], admin);
+    admitCredentialWork();
+    try {
+      const digest = await credentials.hashPassword(password);
+      revalidate();
+      authorize(admin, "manage-users");
+      const id = newId();
+      operators.createOperator({ id, name, digest }, [...new Set(roles)], admin);
+    } finally {
+      credentialOperations--;
+    }
   }
   return { actor, authorize, end, login, needsAdmin, addOperator, capabilities, guardSession };
 }

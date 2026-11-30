@@ -24,14 +24,15 @@ export function registerRecoveryHandlers(db: Database.Database, identity: Identi
         const root = app.getPath("userData");
         const live = activeDirectory(root);
         if (action === "backup") {
-          const path = snapshot(db, live, folder.filePaths[0]);
-          db.prepare("INSERT INTO audit(actor,action,target) VALUES(?,'backup',?)").run(actor, path);
-          return path;
+          return snapshot(db, live, folder.filePaths[0], path => {
+            db.prepare("INSERT INTO audit(actor,action,target) VALUES(?,'backup',?)").run(actor, path);
+          });
         }
-        const id = stageRestore(folder.filePaths[0], root);
-        snapshot(db, live, join(root, "backups"));
-        db.prepare("INSERT INTO audit(actor,action,target) VALUES(?,'restore',?)").run(actor, id);
-        activate(root, id);
+        stageRestore(folder.filePaths[0], root, id => {
+          snapshot(db, live, join(root, "backups"));
+          db.prepare("INSERT INTO audit(actor,action,target) VALUES(?,'restore',?)").run(actor, id);
+          activate(root, id);
+        });
         app.relaunch();
         app.exit(0);
         return null;
